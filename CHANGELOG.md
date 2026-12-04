@@ -12,8 +12,11 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
   the WebSocket dial uses its own TLS config with ALPN `http/1.1`, so a pull request that
   negotiated HTTP/2 through Cloudflare no longer breaks every later upgrade with
   `malformed HTTP response`. Failed probes are logged (rate-limited) and back off up to
-  5 minutes. In `auto` mode a dropped WebSocket is redialed once before falling back to
-  long-poll, and the redial gives up on a stuck resume within 30 s. Idle long-poll costs
+  5 minutes, or the policy's probe interval when Core sets a longer one. In `auto` mode a
+  WebSocket that drops after at least 30 s of uptime is redialed once before falling back
+  to long-poll (one that drops sooner falls back at once). When long-poll fallback is
+  allowed, a redial whose resume keeps failing falls back within 30 s; when Core allows
+  only WebSocket, resume keeps retrying on the same connection as before. Idle long-poll costs
   about 67 times the traffic of an idle WebSocket, so a Node that stayed on long-poll
   after a network cut used tens of MB per day. No Node flags, environment variables or
   defaults change.
