@@ -17,11 +17,9 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
   least 30 s is redialed once before falling back (one that drops sooner falls back at
   once), and the redial's resume retries for at most 30 s before the Worker starts
   long-poll. When Core allows only WebSocket, the Worker keeps redialing and retrying
-  resume on WebSocket as before. Idle long-poll costs
-  about 67 times the traffic of an idle WebSocket, so a Node that stayed on long-poll
-  after a network cut used tens of MB per day. No Node flags, environment variables or
-  defaults change.
-
+  resume on WebSocket as before. Idle long-poll costs roughly 70 times the traffic of an
+  idle WebSocket, so a Node that stayed on long-poll after a network cut used tens of MB
+  per day. No Node flags, environment variables or defaults change.
 - Claude: a Claude Code CLI that is not signed in or whose login expired no longer
   holds a Run until the Node timeout (30 minutes by default). The Run fails with
   `PROVIDER_AUTH_FAILED` and the CLI's own message (for example "Failed to
@@ -98,6 +96,16 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 - Documented Ubuntu 26.04: under the default bwrap policy, Codex native
   isolation works, but Claude Bash calls fail closed because Claude's sandbox
   needs capability-bearing nested user namespaces.
+- Build with Go 1.26.11 (`toolchain go1.26.11`, which CI and release builds
+  read) and upgrade `golang.org/x/net` to v0.62.0. Release binaries were built
+  with Go 1.26.4, where `govulncheck` finds 22 advisories reachable from
+  `cmd/openlinker-agent-node` in the standard library, GO-2026-6859 among them.
+  Four of them (GO-2026-6603, GO-2026-6611, GO-2026-6612, GO-2026-6617) are
+  also reachable through x/net v0.58.0. The new toolchain and x/net fix all
+  22. The `go` line stays at 1.26.4, so modules that import Node's public
+  packages need no newer Go. GO-2026-6278 in `github.com/gorilla/websocket`
+  v1.5.3 has no newer tagged fix and stays: the SDK's Runtime WebSocket client
+  uses it, so the mask keys of the frames Node sends are predictable.
 
 ## 0.2.0 - 2026-10-05
 
