@@ -7,7 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261204131636-4672a8c70dd8
 	golang.org/x/net v0.62.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
