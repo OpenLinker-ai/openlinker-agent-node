@@ -3,7 +3,7 @@ module github.com/OpenLinker-ai/openlinker-agent-node
 go 1.26.4
 
 require (
-	github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261108071305-2c5fa0b19319
+	github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261204131636-4672a8c70dd8
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0
 )
