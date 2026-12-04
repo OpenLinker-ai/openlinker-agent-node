@@ -7,6 +7,19 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 
 ## Unreleased
 
+- Pin Go SDK `v0.2.1-0.20261204131636-4672a8c70dd8` (openlinker-go main `4672a8c7`, #59).
+  The embedded Runtime Worker now returns to WebSocket after falling back to long-poll:
+  the WebSocket dial uses its own TLS config with ALPN `http/1.1`, so a pull request that
+  negotiated HTTP/2 through Cloudflare no longer breaks every later upgrade with
+  `malformed HTTP response`. Failed probes are logged (rate-limited) and back off up to
+  5 minutes, or the policy's probe interval when Core sets a longer one. In `auto` mode,
+  when Core allows long-poll fallback, a WebSocket that drops after being watched for at
+  least 30 s is redialed once before falling back (one that drops sooner falls back at
+  once), and the redial's resume retries for at most 30 s before the Worker starts
+  long-poll. When Core allows only WebSocket, the Worker keeps redialing and retrying
+  resume on WebSocket as before. Idle long-poll costs roughly 70 times the traffic of an
+  idle WebSocket, so a Node that stayed on long-poll after a network cut used tens of MB
+  per day. No Node flags, environment variables or defaults change.
 - Claude: a Claude Code CLI that is not signed in or whose login expired no longer
   holds a Run until the Node timeout (30 minutes by default). The Run fails with
   `PROVIDER_AUTH_FAILED` and the CLI's own message (for example "Failed to
