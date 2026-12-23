@@ -569,7 +569,7 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 			code   string
 		}{
 			"missing service.env": {reason: "not installed"},
-			"invalid configuration": {reason: "OPENLINKER_AGENT_NODE_CAPACITY", code: "configuration_invalid", lines: func(sandbox *serviceSandbox, dataDir string) []string {
+			"invalid configuration": {reason: "--check-config", code: "configuration_invalid", lines: func(sandbox *serviceSandbox, dataDir string) []string {
 				return append(sandbox.httpEnvironment(core, backend, dataDir), "OPENLINKER_AGENT_NODE_CAPACITY=invalid")
 			}},
 			"relative data directory": {reason: "absolute", code: "data_dir_not_absolute", lines: func(sandbox *serviceSandbox, dataDir string) []string {
@@ -600,6 +600,9 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 				stdout, stderr, err := runServiceBinary(t, binary, sandbox.childEnv(), 15*time.Second, "service", "run", "--name", "alpha")
 				if err == nil || stdout != "" || !strings.Contains(stderr, scenario.reason) || strings.Contains(stderr, serviceTestToken) {
 					t.Fatalf("service run: error=%v stdout=%q stderr=%q", err, stdout, stderr)
+				}
+				if strings.Contains(stderr, "must be a non-negative integer") {
+					t.Fatalf("service run wrote the raw configuration error to its log: %q", stderr)
 				}
 				if core.discoveryRequests.Load() != before {
 					t.Fatal("a failed start reached the platform")
