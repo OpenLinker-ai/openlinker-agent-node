@@ -221,11 +221,11 @@ func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallR
 		return InstallReport{}, fmt.Errorf("write the service unit: %w", err)
 	}
 	if err := host.Manager.Start(ctx, name); err != nil {
-		return InstallReport{}, host.rollback(ctx, name, err)
+		return InstallReport{Warnings: report.Warnings}, host.rollback(ctx, name, err)
 	}
 	connected, err := host.awaitStart(ctx, name, dir, startID)
 	if err != nil {
-		return InstallReport{}, host.rollback(ctx, name, err)
+		return InstallReport{Warnings: report.Warnings}, host.rollback(ctx, name, err)
 	}
 	clearStartFiles(dir)
 	report.Connected = connected

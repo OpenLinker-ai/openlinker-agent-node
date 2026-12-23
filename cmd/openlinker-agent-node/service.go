@@ -144,11 +144,11 @@ func serviceCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 
 func serviceInstall(ctx context.Context, parsed serviceArguments, stdout, stderr io.Writer, host *servicehost.Host) error {
 	report, err := host.Install(ctx, servicehost.InstallOptions{Name: parsed.name, EnvFile: parsed.envFile})
-	if err != nil {
-		return err
-	}
 	for _, warning := range report.Warnings {
 		fmt.Fprintf(stderr, "warning: %s\n", warning)
+	}
+	if err != nil {
+		return err
 	}
 	headline := "service %s is installed and connected to the platform\n"
 	if !report.Connected {
