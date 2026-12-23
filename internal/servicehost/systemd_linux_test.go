@@ -152,7 +152,7 @@ func TestSystemdState(t *testing.T) {
 	ctx := context.Background()
 	runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=4242\nResult=success\nExecMainStatus=0\n"}
 	state, err := manager.State(ctx, "alpha")
-	if err != nil || !state.Active || state.PID != 4242 || state.Detail != "running" || state.LastExit != "" {
+	if err != nil || state.Job != JobRunning || state.PID != 4242 || state.Detail != "running" || state.LastExit != "" {
 		t.Fatalf("running state = %#v %v", state, err)
 	}
 	if got := runner.recorded(); got[0] != "systemctl --user show "+systemdUnitName+" --property=LoadState,ActiveState,SubState,MainPID,Result,ExecMainStatus" {
@@ -160,17 +160,17 @@ func TestSystemdState(t *testing.T) {
 	}
 	runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nMainPID=0\nResult=exit-code\nExecMainStatus=1\n"}
 	state, err = manager.State(ctx, "alpha")
-	if err != nil || !state.Active || state.PID != 0 || state.Detail != "activating (auto-restart)" || state.LastExit != "exit-code (status 1)" {
+	if err != nil || state.Job != JobUnsettled || state.PID != 0 || state.Detail != "activating (auto-restart)" || state.LastExit != "exit-code (status 1)" {
 		t.Fatalf("restarting state = %#v %v", state, err)
 	}
 	runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nResult=signal\nExecMainStatus=9\n"}
 	state, err = manager.State(ctx, "alpha")
-	if err != nil || state.Active || state.Detail != "failed" || state.LastExit != "signal (status 9)" {
+	if err != nil || state.Job != JobStopped || state.Detail != "failed" || state.LastExit != "signal (status 9)" {
 		t.Fatalf("failed state = %#v %v", state, err)
 	}
 	runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nResult=success\nExecMainStatus=0\n"}
 	state, err = manager.State(ctx, "alpha")
-	if err != nil || state.Active || state.Detail != "not loaded" || state.LastExit != "" {
+	if err != nil || state.Job != JobStopped || state.Detail != "not loaded" || state.LastExit != "" {
 		t.Fatalf("missing state = %#v %v", state, err)
 	}
 	runner.results["systemctl --user show"] = CommandResult{ExitCode: 1, Output: "Failed to connect to bus: No medium found"}
@@ -189,10 +189,29 @@ func TestSystemdState(t *testing.T) {
 			t.Fatalf("%s was read as a stopped service: %#v", label, state)
 		}
 	}
-	for _, active := range []string{"reloading", "deactivating", "maintenance", "refreshing"} {
-		runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=loaded\nActiveState=" + active + "\nSubState=x\nMainPID=0\nResult=success\nExecMainStatus=0\n"}
-		if state, err := manager.State(ctx, "alpha"); err != nil || !state.Active {
-			t.Fatalf("%s was read as stopped: %#v %v", active, state, err)
+	for _, transitional := range []string{"activating", "reloading", "deactivating", "maintenance", "refreshing"} {
+		for _, pid := range []string{"0", "4242"} {
+			runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=loaded\nActiveState=" + transitional + "\nSubState=x\nMainPID=" + pid + "\nResult=success\nExecMainStatus=0\n"}
+			if state, err := manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled {
+				t.Fatalf("%s with pid %s was read as %q: %v", transitional, pid, state.Job, err)
+			}
+		}
+	}
+	for label, output := range map[string]string{
+		"active without a process":       "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=0\n",
+		"active but exited":              "LoadState=loaded\nActiveState=active\nSubState=exited\nMainPID=0\n",
+		"inactive with a process":        "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=4242\n",
+		"not found but still activating": "LoadState=not-found\nActiveState=deactivating\nSubState=stop-sigterm\nMainPID=4242\n",
+	} {
+		runner.results["systemctl --user show"] = CommandResult{Output: output}
+		if state, err := manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled {
+			t.Fatalf("%s was read as %q: %v", label, state.Job, err)
+		}
+	}
+	for _, load := range []string{"masked", "error", "bad-setting", "stub", "merged", "hibernated"} {
+		runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=" + load + "\nActiveState=inactive\nSubState=dead\nMainPID=0\n"}
+		if state, err := manager.State(ctx, "alpha"); err == nil {
+			t.Fatalf("load state %s with an inactive unit permitted removal: %#v", load, state)
 		}
 	}
 }

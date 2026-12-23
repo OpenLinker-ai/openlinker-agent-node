@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/internal/servicehost"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providertest"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
@@ -39,11 +40,43 @@ type managerJob struct {
 	Answer     string `json:"answer"`
 }
 
+type processInspection struct {
+	PIDs     []int  `json:"pids"`
+	ExitCode int    `json:"exit_code"`
+	Answer   string `json:"answer"`
+	Failure  string `json:"failure,omitempty"`
+}
+
+func inspectProcesses(answer string, code int) processInspection {
+	inspection := processInspection{PIDs: []int{}, ExitCode: code, Answer: answer}
+	switch code {
+	case 0:
+		for _, field := range strings.Fields(answer) {
+			pid, err := strconv.Atoi(field)
+			if err != nil || pid <= 0 {
+				inspection.Failure = "the process listing is not a list of process ids"
+				return inspection
+			}
+			inspection.PIDs = append(inspection.PIDs, pid)
+		}
+		if len(inspection.PIDs) == 0 {
+			inspection.Failure = "the process listing reported a match without a process id"
+		}
+	case 1:
+		if strings.TrimSpace(answer) != "" {
+			inspection.Failure = "the process listing reported no match but printed output"
+		}
+	default:
+		inspection.Failure = fmt.Sprintf("the process listing failed with exit status %d", code)
+	}
+	return inspection
+}
+
 type acceptanceDriver interface {
 	service(args ...string) (stdout, stderr string, err error)
 	logs(name string) string
 	job(name, unitPath string) managerJob
-	processes(name string) []int
+	processes(name string) processInspection
 	restartWindow() time.Duration
 	describe() map[string]string
 }
@@ -61,14 +94,14 @@ func (driver sandboxDriver) job(name, _ string) managerJob {
 	if err != nil {
 		return managerJob{Registered: true, Answer: err.Error()}
 	}
-	return managerJob{Registered: state.Active, PID: state.PID, Answer: state.Detail}
+	return managerJob{Registered: state.Job != servicehost.JobStopped, PID: state.PID, Answer: state.Detail}
 }
 
-func (driver sandboxDriver) processes(name string) []int {
+func (driver sandboxDriver) processes(name string) processInspection {
 	if pid := driver.sandbox.manager.pid(name); pid != 0 {
-		return []int{pid}
+		return inspectProcesses(strconv.Itoa(pid), 0)
 	}
-	return nil
+	return inspectProcesses("", 1)
 }
 
 func (driver sandboxDriver) restartWindow() time.Duration { return time.Second }
@@ -160,18 +193,8 @@ func (driver installedDriver) job(_ string, unitPath string) managerJob {
 	return job
 }
 
-func (driver installedDriver) processes(name string) []int {
-	answer, code := commandAnswer("pgrep", "-f", "service run --name "+name+"$")
-	if code != 0 {
-		return nil
-	}
-	var pids []int
-	for _, field := range strings.Fields(answer) {
-		if pid, err := strconv.Atoi(field); err == nil {
-			pids = append(pids, pid)
-		}
-	}
-	return pids
+func (driver installedDriver) processes(name string) processInspection {
+	return inspectProcesses(commandAnswer("pgrep", "-f", "service run --name "+name+"$"))
 }
 
 func (driver installedDriver) restartWindow() time.Duration { return 15 * time.Second }
@@ -201,16 +224,18 @@ func firstLines(text string, count int) string {
 
 type acceptanceEvidence struct {
 	mu          sync.Mutex
-	Test        string                    `json:"test"`
-	Outcome     string                    `json:"outcome"`
-	GoVersion   string                    `json:"go_version"`
-	Platform    string                    `json:"platform"`
-	Environment map[string]string         `json:"environment"`
-	Settings    map[string][]string       `json:"configured_setting_names"`
-	Steps       []string                  `json:"steps"`
-	States      map[string]map[string]any `json:"states"`
-	Jobs        map[string]managerJob     `json:"manager_answers"`
-	Events      map[string][]string       `json:"observed_events"`
+	Test        string                       `json:"test"`
+	Outcome     string                       `json:"outcome"`
+	GoVersion   string                       `json:"go_version"`
+	Platform    string                       `json:"platform"`
+	Environment map[string]string            `json:"environment"`
+	Settings    map[string][]string          `json:"configured_setting_names"`
+	Steps       []string                     `json:"steps"`
+	States      map[string]map[string]any    `json:"states"`
+	Jobs        map[string]managerJob        `json:"manager_answers"`
+	Processes   map[string]processInspection `json:"process_inspections"`
+	Skipped     []string                     `json:"cleanup_skipped"`
+	Events      map[string][]string          `json:"observed_events"`
 	replace     []string
 }
 
@@ -218,7 +243,7 @@ func newAcceptanceEvidence(t *testing.T, driver acceptanceDriver, root string) *
 	evidence := &acceptanceEvidence{
 		Test: t.Name(), Outcome: "incomplete", GoVersion: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Environment: driver.describe(), Settings: map[string][]string{}, States: map[string]map[string]any{},
-		Jobs: map[string]managerJob{}, Events: map[string][]string{},
+		Jobs: map[string]managerJob{}, Events: map[string][]string{}, Processes: map[string]processInspection{}, Skipped: []string{},
 		replace: []string{root, "<work>"},
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -254,6 +279,19 @@ func (evidence *acceptanceEvidence) job(label string, job managerJob) {
 	evidence.mu.Lock()
 	defer evidence.mu.Unlock()
 	evidence.Jobs[label] = job
+}
+
+func (evidence *acceptanceEvidence) processes(label string, inspection processInspection) {
+	inspection.Answer = evidence.sanitize(inspection.Answer)
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Processes[label] = inspection
+}
+
+func (evidence *acceptanceEvidence) skipped(format string, args ...any) {
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Skipped = append(evidence.Skipped, evidence.sanitize(fmt.Sprintf(format, args...)))
 }
 
 func (evidence *acceptanceEvidence) settings(name string, lines []string) {
@@ -484,13 +522,31 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 	model := newModelFixture(t)
 	model.plainJSON = !inputs.native()
 	run := prefix + "-" + randomSuffix(t)
-	var created []string
+	var attempted []string
 	instances := map[string]acceptanceInstance{}
+	ownedBy := "OPENLINKER_AGENT_NODE_DATA_DIR=" + filepath.Join(root, "runtime") + string(filepath.Separator)
 	t.Cleanup(func() {
 		for name, target := range instances {
 			evidence.events(name, target.core.snapshot().events)
 		}
-		for _, name := range created {
+		for _, name := range attempted {
+			stdout, _, err := driver.service("status", "--name", name, "--json")
+			if err != nil {
+				continue
+			}
+			var known struct {
+				EnvPath string `json:"env_path"`
+			}
+			if json.Unmarshal([]byte(stdout), &known) != nil || known.EnvPath == "" {
+				evidence.skipped("%s: its status could not be read, so it was left alone", name)
+				continue
+			}
+			raw, err := os.ReadFile(known.EnvPath)
+			if err != nil || !strings.Contains(string(raw), ownedBy) {
+				evidence.skipped("%s: its service.env does not carry the values of this run, so it was left alone", name)
+				t.Errorf("%s exists but does not carry the values of this run; it was not removed", name)
+				continue
+			}
 			_, _, _ = driver.service("uninstall", "--name", name, "--purge-env")
 		}
 		evidence.write(t)
@@ -532,7 +588,12 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		return parsed
 	}
 	attempt := func(target acceptanceInstance) (string, string, error) {
-		created = append(created, target.name)
+		t.Helper()
+		_, stderr, err := driver.service("status", "--name", target.name)
+		if err == nil || !strings.Contains(stderr+err.Error(), "not installed") {
+			t.Fatalf("a service named %s exists before this run installed it (%v %s); it is not touched", target.name, err, stderr)
+		}
+		attempted = append(attempted, target.name)
 		return driver.service("install", "--name", target.name, "--env-file", target.envFile)
 	}
 	install := func(target acceptanceInstance) {
@@ -562,8 +623,13 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		if job.Registered || job.PID != 0 {
 			t.Fatalf("%s: the service manager still knows %s: %#v", label, target.name, job)
 		}
-		if pids := driver.processes(target.name); len(pids) != 0 {
-			t.Fatalf("%s: processes of %s still exist: %v", label, target.name, pids)
+		inspection := driver.processes(target.name)
+		evidence.processes(label, inspection)
+		if inspection.Failure != "" {
+			t.Fatalf("%s: the processes of %s could not be inspected: %s (%q)", label, target.name, inspection.Failure, inspection.Answer)
+		}
+		if len(inspection.PIDs) != 0 {
+			t.Fatalf("%s: processes of %s still exist: %v", label, target.name, inspection.PIDs)
 		}
 		if _, err := os.Stat(unitPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s: the unit of %s still exists: %v", label, target.name, err)
@@ -584,6 +650,11 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 	}
 	registered := driver.job(first.name, running.UnitPath)
 	evidence.job("a while running", registered)
+	alive := driver.processes(first.name)
+	evidence.processes("a while running", alive)
+	if alive.Failure != "" || len(alive.PIDs) != 1 || alive.PIDs[0] != running.PID {
+		t.Fatalf("the process inspection does not see the running service: %#v, status pid %d", alive, running.PID)
+	}
 	if !registered.Registered || registered.PID != running.PID {
 		t.Fatalf("the service manager does not run the process that status reports: %#v, status pid %d", registered, running.PID)
 	}
@@ -694,11 +765,8 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 	}
 	time.Sleep(driver.restartWindow())
 	for label, target := range map[string]acceptanceInstance{"a": first, "b": second} {
-		if pids := driver.processes(target.name); len(pids) != 0 {
-			t.Fatalf("%s came back after it was uninstalled: %v", target.name, pids)
-		}
-		reopenStore(t, target.dataDir)
 		assertGone(label+" after the restart window", target, unitPaths[label])
+		reopenStore(t, target.dataDir)
 	}
 	evidence.mu.Lock()
 	evidence.Outcome = "completed"
@@ -813,4 +881,26 @@ func TestServiceAcceptance(t *testing.T) {
 func TestServiceAcceptanceWithHTTPBackend(t *testing.T) {
 	requireRealServiceOptIn(t)
 	runInstalledServiceAcceptance(t, acceptanceInputs{}, "olplain")
+}
+
+func TestProcessInspectionOnlyTreatsTheNoMatchAnswerAsAbsence(t *testing.T) {
+	if found := inspectProcesses("4242\n4243\n", 0); found.Failure != "" || len(found.PIDs) != 2 || found.PIDs[0] != 4242 || found.PIDs[1] != 4243 {
+		t.Fatalf("matches = %#v", found)
+	}
+	if none := inspectProcesses("", 1); none.Failure != "" || len(none.PIDs) != 0 {
+		t.Fatalf("no match = %#v", none)
+	}
+	for label, inspection := range map[string]processInspection{
+		"syntax error":            inspectProcesses("pgrep: invalid option", 2),
+		"fatal error":             inspectProcesses("", 3),
+		"could not run":           inspectProcesses("", -2),
+		"killed":                  inspectProcesses("", -1),
+		"a match without ids":     inspectProcesses("", 0),
+		"a match with other text": inspectProcesses("4242 node", 0),
+		"no match with output":    inspectProcesses("pgrep: cannot open process table", 1),
+	} {
+		if inspection.Failure == "" {
+			t.Fatalf("%s was read as a clean answer: %#v", label, inspection)
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -151,7 +152,22 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 		}
 	})
 
-	t.Run("a restart after the installer died does not serve and is recoverable", func(t *testing.T) {
+	for label, survivingRequest := range map[string]bool{
+		"a restart after the installer died does not serve and is recoverable":          false,
+		"a first start after the installer died before the claim does not serve either": true,
+	} {
+		t.Run(label, func(t *testing.T) {
+			interruptedInstall(t, binary, survivingRequest)
+		})
+	}
+
+	t.Run("diagnostics never persist or print configuration values", func(t *testing.T) {
+		diagnosticsKeepValuesOut(t, binary)
+	})
+}
+
+func interruptedInstall(t *testing.T, binary string, survivingRequest bool) {
+	{
 		sandbox := newServiceSandbox(t, binary)
 		core := newServiceTestCore(t)
 		backend := newServiceBackend(t)
@@ -166,6 +182,11 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 		}
 		if err := os.WriteFile(filepath.Join(dir, "install.pending"), []byte(`{"start_id":"`+strings.Repeat("a", 32)+`"}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if survivingRequest {
+			if err := os.WriteFile(filepath.Join(dir, "start-request"), []byte(strings.Repeat("a", 32)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		unit, err := sandbox.manager.Unit(servicehost.UnitSpec{
 			Name: "alpha", Executable: binary, Arguments: []string{"service", "run", "--name", "alpha"},
@@ -233,9 +254,11 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 		if stdout, stderr, err := sandbox.command("install", "--name", "alpha", "--env-file", source); err != nil || !strings.Contains(stdout, "connected to the platform") {
 			t.Fatalf("install after the recovery: %v %q %q\nlogs: %s", err, stdout, stderr, sandbox.logs("alpha"))
 		}
-	})
+	}
+}
 
-	t.Run("diagnostics never persist or print configuration values", func(t *testing.T) {
+func diagnosticsKeepValuesOut(t *testing.T, binary string) {
+	{
 		sandbox := newServiceSandbox(t, binary)
 		core := newServiceTestCore(t)
 		backend := newServiceBackend(t)
@@ -259,8 +282,23 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, stderr, err := runServiceBinary(t, binary, sandbox.childEnv(), 15*time.Second, "service", "run", "--name", "alpha")
-		if err == nil || !strings.Contains(stderr, "invalid OPENLINKER_AGENT_NODE_HELPER") {
+		if err == nil || !strings.Contains(stderr, "configuration") || !strings.Contains(stderr, "--check-config") {
 			t.Fatalf("service run with an invalid setting: %v %q", err, stderr)
+		}
+		if strings.Contains(stderr, serviceCanary) {
+			t.Fatalf("the service log received a configured value: %q", stderr)
+		}
+		documented := documentedCheckCommand(t)
+		named := buildTransportFixture(t, "openlinker-agent-node", ".")
+		check := exec.Command("/bin/sh", "-c", documented)
+		check.Dir = sandbox.home
+		check.Env = []string{
+			"HOME=" + sandbox.home, "PATH=" + filepath.Dir(named) + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"SERVICE_ENV=" + filepath.Join(dir, "service.env"), "OPENLINKER_AGENT_NODE_HELPER=shell-value-must-not-win",
+		}
+		interactive, err := check.CombinedOutput()
+		if err == nil || !strings.Contains(string(interactive), "invalid OPENLINKER_AGENT_NODE_HELPER="+serviceCanary) {
+			t.Fatalf("the documented command does not show the full configuration error: %v %s", err, interactive)
 		}
 		for _, file := range []string{"status.json", "start-" + startID + ".json"} {
 			raw, err := os.ReadFile(filepath.Join(dir, file))
@@ -300,5 +338,27 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 		if strings.Contains(stdout+stderr, serviceCanary) {
 			t.Fatalf("the install printed a configured value: %q %q", stdout, stderr)
 		}
-	})
+	}
+}
+
+func documentedCheckCommand(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "background-service.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	start := strings.Index(text, `(cd "$HOME" && env -i`)
+	if start < 0 {
+		t.Fatal("docs/background-service.md does not document how to see the full configuration error")
+	}
+	end := strings.Index(text[start:], "\n```")
+	if end < 0 {
+		t.Fatal("the documented command is not inside a fenced block")
+	}
+	command := text[start : start+end]
+	if !strings.Contains(command, "--check-config") || !strings.Contains(command, `"$SERVICE_ENV"`) {
+		t.Fatalf("unexpected documented command: %s", command)
+	}
+	return command
 }

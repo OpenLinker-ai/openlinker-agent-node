@@ -174,33 +174,53 @@ func caseInsensitive(t *testing.T, dir string) bool {
 	return err == nil
 }
 
-func TestInstallRejectsCaseAliasesOfAnInstalledDataDirectory(t *testing.T) {
+func TestInstallComparesOnlyMissingDirectoryNamesWithoutCase(t *testing.T) {
 	fixture := newTestHost(t)
 	parent := filepath.Join(fixture.root, "Data")
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fixture.reportOnStart(PhaseStarting, PhaseLocked, PhaseReady)
-	if _, err := fixture.Install(context.Background(), InstallOptions{
-		Name: "beta", EnvFile: fixture.envFile(t, testDataDirKey+"="+filepath.Join(parent, "runtime", "beta")),
-	}); err != nil {
+	install := func(name, dataDir string) error {
+		fixture.reportOnStart(PhaseStarting, PhaseLocked, PhaseReady)
+		_, err := fixture.Install(context.Background(), InstallOptions{Name: name, EnvFile: fixture.envFile(t, testDataDirKey+"="+dataDir)})
+		return err
+	}
+	if err := install("beta", filepath.Join(parent, "runtime", "beta")); err != nil {
 		t.Fatal(err)
 	}
+	insensitive := caseInsensitive(t, fixture.root)
 	aliases := []string{filepath.Join(parent, "Runtime", "BETA"), filepath.Join(parent, "runtime", "Beta")}
-	if caseInsensitive(t, fixture.root) {
+	if insensitive {
 		aliases = append(aliases, filepath.Join(fixture.root, "data", "runtime", "beta"), filepath.Join(fixture.root, "DATA", "RUNTIME", "BETA"))
 	}
 	for _, alias := range aliases {
-		_, err := fixture.Install(context.Background(), InstallOptions{Name: "alpha", EnvFile: fixture.envFile(t, testDataDirKey+"="+alias)})
-		if !errors.Is(err, ErrDataDirConflict) {
-			t.Fatalf("%s was not recognised as the data directory of beta: %v", alias, err)
+		if err := install("alpha", alias); !errors.Is(err, ErrDataDirConflict) {
+			t.Fatalf("the not yet existing %s was not compared without case with the data directory of beta: %v", alias, err)
 		}
 	}
 	mustNotExist(t, filepath.Join(parent, "runtime"))
-	if _, err := fixture.Install(context.Background(), InstallOptions{
-		Name: "alpha", EnvFile: fixture.envFile(t, testDataDirKey+"="+filepath.Join(parent, "runtime", "alpha")),
-	}); err != nil {
+	if err := install("alpha", filepath.Join(parent, "runtime", "alpha")); err != nil {
 		t.Fatalf("a different directory under the same parent was rejected: %v", err)
+	}
+
+	lower, upper := filepath.Join(fixture.root, "existing", "store"), filepath.Join(fixture.root, "existing", "STORE")
+	if err := os.MkdirAll(lower, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("gamma", lower); err != nil {
+		t.Fatal(err)
+	}
+	if insensitive {
+		if err := install("delta", upper); !errors.Is(err, ErrDataDirConflict) {
+			t.Fatalf("an existing directory reached through another case was not recognised by its identity: %v", err)
+		}
+		return
+	}
+	if err := os.MkdirAll(upper, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("delta", upper); err != nil {
+		t.Fatalf("two existing directories that differ only by case on a case-sensitive filesystem are different directories: %v", err)
 	}
 }
 

@@ -654,13 +654,17 @@ func (manager *processManager) State(_ context.Context, name string) (servicehos
 	defer manager.mu.Unlock()
 	process := manager.units[name]
 	if process == nil {
-		return servicehost.UnitState{Detail: "not loaded"}, nil
+		return servicehost.UnitState{Job: servicehost.JobStopped, Detail: "not loaded"}, nil
 	}
 	select {
 	case <-process.done:
-		return servicehost.UnitState{Active: !process.stopped, Detail: "waiting", LastExit: process.exit}, nil
+		job := servicehost.JobUnsettled
+		if process.stopped {
+			job = servicehost.JobStopped
+		}
+		return servicehost.UnitState{Job: job, Detail: "waiting", LastExit: process.exit}, nil
 	default:
-		return servicehost.UnitState{Active: true, PID: process.command.Process.Pid, Detail: "running"}, nil
+		return servicehost.UnitState{Job: servicehost.JobRunning, PID: process.command.Process.Pid, Detail: "running"}, nil
 	}
 }
 

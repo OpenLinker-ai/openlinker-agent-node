@@ -142,9 +142,9 @@ func (manager *fakeManager) State(_ context.Context, name string) (UnitState, er
 	if manager.stateErr != nil {
 		return UnitState{}, manager.stateErr
 	}
-	state := UnitState{Active: manager.active[name], PID: manager.pid[name], LastExit: manager.lastExit[name], Detail: "stopped"}
-	if state.Active {
-		state.Detail = "running"
+	state := UnitState{Job: JobStopped, PID: manager.pid[name], LastExit: manager.lastExit[name], Detail: "stopped"}
+	if manager.active[name] {
+		state.Job, state.Detail = JobRunning, "running"
 	}
 	return state, nil
 }
@@ -283,7 +283,7 @@ func leftovers(t *testing.T, dir string) []string {
 }
 
 func (fixture *testHost) running() UnitState {
-	return UnitState{Active: true, PID: os.Getpid(), Detail: "running"}
+	return UnitState{Job: JobRunning, PID: os.Getpid(), Detail: "running"}
 }
 
 func (fixture *testHost) startMarker(t *testing.T, name string) marker {

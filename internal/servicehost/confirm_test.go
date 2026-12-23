@@ -39,11 +39,11 @@ func TestInstallNeedsAnActiveMatchingLiveProcessBeforeItReportsConnected(t *test
 	}{
 		"the manager is restarting the job and reports no process": {alive: true, message: "service manager",
 			state: func(*testHost) (UnitState, error) {
-				return UnitState{Active: true, PID: 0, Detail: "activating (auto-restart)"}, nil
+				return UnitState{Job: JobUnsettled, PID: 0, Detail: "activating (auto-restart)"}, nil
 			}},
 		"the manager reports the job as not active": {alive: true, message: "service manager",
 			state: func(*testHost) (UnitState, error) {
-				return UnitState{Active: false, PID: os.Getpid(), Detail: "inactive"}, nil
+				return UnitState{Job: JobStopped, PID: os.Getpid(), Detail: "inactive"}, nil
 			}},
 		"the manager cannot be asked": {alive: true, message: "service manager",
 			state: func(*testHost) (UnitState, error) {
@@ -51,7 +51,7 @@ func TestInstallNeedsAnActiveMatchingLiveProcessBeforeItReportsConnected(t *test
 			}},
 		"the manager runs another process": {alive: true, fastFail: true, message: "another process",
 			state: func(*testHost) (UnitState, error) {
-				return UnitState{Active: true, PID: os.Getpid() + 1, Detail: "running"}, nil
+				return UnitState{Job: JobRunning, PID: os.Getpid() + 1, Detail: "running"}, nil
 			}},
 		"the reporting process is gone": {alive: false, fastFail: true, message: "exited",
 			state: func(fixture *testHost) (UnitState, error) { return fixture.running(), nil }},
@@ -97,7 +97,7 @@ func TestInstallRetriesInconclusiveManagerAnswersUntilOneConfirms(t *testing.T) 
 		case call <= 2:
 			return UnitState{}, errors.New("temporary failure"), true
 		case call <= 4:
-			return UnitState{Active: true, PID: 0, Detail: "activating"}, nil, true
+			return UnitState{Job: JobUnsettled, PID: 0, Detail: "activating"}, nil, true
 		}
 		return UnitState{}, nil, false
 	}
@@ -172,7 +172,7 @@ func TestInstallNeedsAnActiveProcessForALockedService(t *testing.T) {
 		if rollingBack || fixture.clock.Now().Sub(started) < fixture.StartTimeout {
 			return UnitState{}, nil, false
 		}
-		return UnitState{Active: true, PID: 0, Detail: "activating (auto-restart)"}, nil, true
+		return UnitState{Job: JobUnsettled, PID: 0, Detail: "activating (auto-restart)"}, nil, true
 	}
 	report, err := fixture.installAlpha(t, context.Background())
 	if !errors.Is(err, ErrStartFailed) || report.Connected || !strings.Contains(err.Error(), "service manager") {
@@ -233,7 +233,7 @@ func TestInstallFailsWhenTheServiceRestartsDuringConfirmation(t *testing.T) {
 		if polls < 5 {
 			return fixture.running(), nil, true
 		}
-		return UnitState{Active: true, PID: os.Getpid() + 7, Detail: "running"}, nil, true
+		return UnitState{Job: JobRunning, PID: os.Getpid() + 7, Detail: "running"}, nil, true
 	}
 	started := fixture.clock.Now()
 	report, err := fixture.installAlpha(t, context.Background())

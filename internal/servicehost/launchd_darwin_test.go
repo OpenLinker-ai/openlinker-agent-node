@@ -203,24 +203,24 @@ func TestLaunchdState(t *testing.T) {
 	ctx := context.Background()
 	runner.results["launchctl print"] = CommandResult{Output: launchdRunning}
 	state, err := manager.State(ctx, "alpha")
-	if err != nil || !state.Active || state.PID != 4242 || state.Detail != "running" || state.LastExit != "exit code 1" {
+	if err != nil || state.Job != JobRunning || state.PID != 4242 || state.Detail != "running" || state.LastExit != "exit code 1" {
 		t.Fatalf("running state = %#v %v", state, err)
 	}
 	runner.results["launchctl print"] = CommandResult{Output: launchdWaiting}
 	state, err = manager.State(ctx, "alpha")
-	if err != nil || !state.Active || state.PID != 0 || state.Detail != "spawn scheduled" || state.LastExit != "signal Killed: 9" {
+	if err != nil || state.Job != JobUnsettled || state.PID != 0 || state.Detail != "spawn scheduled" || state.LastExit != "signal Killed: 9" {
 		t.Fatalf("waiting state = %#v %v", state, err)
 	}
 	runner.results["launchctl print"] = CommandResult{ExitCode: 113, Output: "Bad request.\nCould not find service \"ai.openlinker.agent-node.alpha\" in domain for user gui: 501"}
 	state, err = manager.State(ctx, "alpha")
-	if err != nil || state.Active || state.PID != 0 || state.Detail != "not loaded" {
+	if err != nil || state.Job != JobStopped || state.PID != 0 || state.Detail != "not loaded" {
 		t.Fatalf("unloaded state = %#v %v", state, err)
 	}
 	if got := runner.recorded(); got[len(got)-1] != "launchctl print gui/501/ai.openlinker.agent-node.alpha" {
 		t.Fatalf("state command = %v", got)
 	}
 	runner.results["launchctl print"] = CommandResult{ExitCode: 113, Output: ""}
-	if state, err = manager.State(ctx, "alpha"); err != nil || state.Active || state.Detail != "not loaded" {
+	if state, err = manager.State(ctx, "alpha"); err != nil || state.Job != JobStopped || state.Detail != "not loaded" {
 		t.Fatalf("exit 113 without text = %#v %v", state, err)
 	}
 	for _, failure := range []CommandResult{
@@ -235,7 +235,17 @@ func TestLaunchdState(t *testing.T) {
 		}
 	}
 	runner.results["launchctl print"] = CommandResult{Output: "gui/501/ai.openlinker.agent-node.alpha = {\n\tstate = running\n\tpid = not-a-number\n}\n"}
-	if state, err = manager.State(ctx, "alpha"); err != nil || !state.Active || state.PID != 0 {
+	if state, err = manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled || state.PID != 0 {
 		t.Fatalf("a loaded job without a readable pid = %#v %v", state, err)
+	}
+	for _, transitional := range []string{"not running", "waiting", "exited", "spawn scheduled", "xpcproxy", ""} {
+		runner.results["launchctl print"] = CommandResult{Output: "gui/501/ai.openlinker.agent-node.alpha = {\n\tstate = " + transitional + "\n\tpid = 4242\n}\n"}
+		if state, err = manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled {
+			t.Fatalf("a loaded job in state %q with a pid was read as %q: %v", transitional, state.Job, err)
+		}
+	}
+	runner.results["launchctl print"] = CommandResult{Output: "gui/501/ai.openlinker.agent-node.alpha = {\n\tstate = running\n\tpid = 0\n}\n"}
+	if state, err = manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled {
+		t.Fatalf("a running job without a process was read as %q: %v", state.Job, err)
 	}
 }
