@@ -114,7 +114,7 @@ func TestServiceInstallUsesCheckConfigValidation(t *testing.T) {
 	}
 	for name, extra := range map[string][]string{
 		"capacity":       {"OPENLINKER_AGENT_NODE_CAPACITY=invalid", "OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir},
-		"adapter":        {"OPENLINKER_AGENT_NODE_ADAPTER=module", "OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir},
+		"helper":         {"OPENLINKER_AGENT_NODE_HELPER=sometimes", "OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir},
 		"wait event":     {"OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT=maybe", "OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir},
 		"native only":    {"OPENLINKER_AGENT_NODE_HOST_AUTH_CONCURRENCY=serial", "OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir},
 		"relative data":  {"OPENLINKER_AGENT_NODE_DATA_DIR=relative/runtime"},
@@ -620,6 +620,11 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 			raw, _ := os.ReadFile(filepath.Join(sandbox.home, "service-run.log"))
 			return string(raw)
 		}
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("service run log:\n%s", logs())
+			}
+		})
 
 		first, firstDone := start()
 		serviceEventually(t, 20*time.Second, "a Result that the platform refuses", func() bool {

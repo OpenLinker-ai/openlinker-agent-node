@@ -13,6 +13,11 @@ import (
 
 type EnvLookup func(string) string
 
+const (
+	DataDirEnvironment                 = "OPENLINKER_AGENT_NODE_DATA_DIR"
+	HostAuthWaitStatusEventEnvironment = "OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT"
+)
+
 func NewFromEnv() (*Node, error) {
 	return NewFromLookup(os.Getenv)
 }
@@ -65,7 +70,7 @@ func NewFromLookup(get EnvLookup) (*Node, error) {
 		NodeID:            strings.TrimSpace(get("OPENLINKER_NODE_ID")),
 		AgentID:           strings.TrimSpace(get("OPENLINKER_AGENT_ID")),
 		AgentToken:        strings.TrimSpace(get("OPENLINKER_AGENT_TOKEN")),
-		DataDir:           strings.TrimSpace(get("OPENLINKER_AGENT_NODE_DATA_DIR")),
+		DataDir:           strings.TrimSpace(get(DataDirEnvironment)),
 		MTLSCertFile:      strings.TrimSpace(get("OPENLINKER_AGENT_NODE_MTLS_CERT_FILE")),
 		MTLSKeyFile:       strings.TrimSpace(get("OPENLINKER_AGENT_NODE_MTLS_KEY_FILE")),
 		MTLSCAFile:        strings.TrimSpace(get("OPENLINKER_AGENT_NODE_MTLS_CA_FILE")),
@@ -92,10 +97,14 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 	if authConcurrency != "" && authConcurrency != "serial" && authConcurrency != "client-managed" {
 		return nil, fmt.Errorf("HOST_AUTH_CONCURRENCY must be serial or client-managed")
 	}
+	authWaitEvent, err := strictBoolOption(get, HostAuthWaitStatusEventEnvironment, false)
+	if err != nil {
+		return nil, err
+	}
 	envAllowlist := parseCommaList(get("OPENLINKER_AGENT_NODE_ENV_ALLOWLIST"))
 	switch mode {
 	case "http", "openclaw":
-		if err := unisolatedAdapterOptions(get, authConcurrency); err != nil {
+		if err := unisolatedAdapterOptions(get, authConcurrency, authWaitEvent); err != nil {
 			return nil, err
 		}
 		headers, err := parseJSONMap(get("OPENLINKER_AGENT_NODE_HTTP_HEADERS"), "OPENLINKER_AGENT_NODE_HTTP_HEADERS")
@@ -108,7 +117,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			Timeout: time.Duration(timeout) * time.Millisecond,
 		}, nil
 	case "a2a":
-		if err := unisolatedAdapterOptions(get, authConcurrency); err != nil {
+		if err := unisolatedAdapterOptions(get, authConcurrency, authWaitEvent); err != nil {
 			return nil, err
 		}
 		headers, err := parseJSONMap(get("OPENLINKER_AGENT_NODE_A2A_HEADERS"), "OPENLINKER_AGENT_NODE_A2A_HEADERS")
@@ -130,7 +139,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			Timeout:             time.Duration(timeout) * time.Millisecond,
 		}, nil
 	case "command":
-		if err := unisolatedAdapterOptions(get, authConcurrency); err != nil {
+		if err := unisolatedAdapterOptions(get, authConcurrency, authWaitEvent); err != nil {
 			return nil, err
 		}
 		args, err := parseJSONStringArray(get("OPENLINKER_AGENT_NODE_ARGS"), "OPENLINKER_AGENT_NODE_ARGS")
@@ -149,7 +158,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			Timeout:      time.Duration(timeout) * time.Millisecond,
 		}, nil
 	case "claude":
-		isolation, err := providerIsolationFromEnv(get, "claude", authConcurrency)
+		isolation, err := providerIsolationFromEnv(get, "claude", authConcurrency, authWaitEvent)
 		if err != nil {
 			return nil, err
 		}
@@ -176,9 +185,10 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			return nil, err
 		}
 		return &NativeAdapter{Config: agentexec.ProviderConfig{
-			SessionIsolation:    isolation,
-			HostAuthConcurrency: authConcurrency,
-			Provider:            "claude", Bin: defaultString(get("OPENLINKER_AGENT_NODE_CLAUDE_BIN"), "claude"),
+			SessionIsolation:        isolation,
+			HostAuthConcurrency:     authConcurrency,
+			HostAuthWaitStatusEvent: authWaitEvent,
+			Provider:                "claude", Bin: defaultString(get("OPENLINKER_AGENT_NODE_CLAUDE_BIN"), "claude"),
 			ClaudeBaseURL: baseURL,
 			Workspace:     defaultString(get("OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE"), mustGetwd()),
 			Model:         get("OPENLINKER_AGENT_NODE_CLAUDE_MODEL"),
@@ -191,7 +201,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			DelegationBrokerRoot: get("OPENLINKER_AGENT_NODE_DELEGATION_BROKER_ROOT"),
 		}}, nil
 	case "codex":
-		isolation, err := providerIsolationFromEnv(get, "codex", authConcurrency)
+		isolation, err := providerIsolationFromEnv(get, "codex", authConcurrency, authWaitEvent)
 		if err != nil {
 			return nil, err
 		}
@@ -255,9 +265,10 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			return nil, err
 		}
 		return &CodexAdapter{
-			SessionIsolation:    isolation,
-			HostAuthConcurrency: authConcurrency,
-			DelegationTargets:   targets, DelegationProxyBin: get("OPENLINKER_AGENT_NODE_DELEGATION_PROXY_BIN"),
+			SessionIsolation:        isolation,
+			HostAuthConcurrency:     authConcurrency,
+			HostAuthWaitStatusEvent: authWaitEvent,
+			DelegationTargets:       targets, DelegationProxyBin: get("OPENLINKER_AGENT_NODE_DELEGATION_PROXY_BIN"),
 			DelegationBrokerRoot: get("OPENLINKER_AGENT_NODE_DELEGATION_BROKER_ROOT"),
 			CodexBin:             defaultString(get("OPENLINKER_AGENT_NODE_CODEX_BIN"), "codex"),
 			BaseURL:              baseURL,

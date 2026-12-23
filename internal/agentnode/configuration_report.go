@@ -29,6 +29,7 @@ type NativePolicyReport struct {
 
 	// Reported only when enabled, so existing reports keep their shape.
 	CodexContinueOnMaxMessages bool `json:"codex_continue_on_max_messages,omitempty"`
+	HostAuthWaitStatusEvent    bool `json:"host_auth_wait_status_event,omitempty"`
 }
 
 func (node *Node) ConfigurationReport() ConfigurationReport {
@@ -54,6 +55,7 @@ func (node *Node) ConfigurationReport() ConfigurationReport {
 	if config.SessionIsolation.Enabled() {
 		policy.SessionIsolation = "native"
 		policy.HostAuthConcurrency = defaultString(config.HostAuthConcurrency, "serial")
+		policy.HostAuthWaitStatusEvent = config.HostAuthWaitStatusEvent
 		if policy.HostAuthConcurrency == "serial" && node.Capacity > 1 {
 			report.Warnings = append(report.Warnings, "serial_host_auth_capacity_gt_one")
 		}

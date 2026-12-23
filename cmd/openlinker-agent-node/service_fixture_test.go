@@ -196,15 +196,27 @@ func (core *serviceTestCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !serviceDecode(w, r, &request) {
 			return
 		}
+		acknowledged := map[string]bool{}
+		core.mu.Lock()
+		for _, result := range core.results {
+			acknowledged[result.AttemptIdentity.AttemptID] = true
+		}
+		core.mu.Unlock()
 		decisions := make([]openlinker.RuntimeResumeAcceptedPayload, len(request.Attempts))
 		for index, attempt := range request.Attempts {
-			expires := time.Now().Add(time.Minute).UTC()
-			decisions[index] = openlinker.RuntimeResumeAcceptedPayload{
-				AttemptIdentity: attempt.AttemptIdentity, Decision: openlinker.RuntimeResumeContinue, LeaseExpiresAt: &expires,
-				AllowedActions: []openlinker.RuntimeResumeAction{
-					openlinker.RuntimeActionContinueExecution, openlinker.RuntimeActionUploadEvents, openlinker.RuntimeActionUploadResult,
-				},
+			decision := openlinker.RuntimeResumeAcceptedPayload{
+				AttemptIdentity: attempt.AttemptIdentity, Decision: openlinker.RuntimeResumeUploadSpool,
+				AllowedActions: []openlinker.RuntimeResumeAction{openlinker.RuntimeActionUploadEvents, openlinker.RuntimeActionUploadResult},
 			}
+			if acknowledged[attempt.AttemptIdentity.AttemptID] {
+				decision.Decision = openlinker.RuntimeResumeResultAcked
+				decision.AllowedActions = []openlinker.RuntimeResumeAction{openlinker.RuntimeActionClearSpool}
+			} else if attempt.AttemptIdentity.RuntimeSessionID == request.RuntimeSessionID {
+				expires := time.Now().Add(time.Minute).UTC()
+				decision.Decision, decision.LeaseExpiresAt = openlinker.RuntimeResumeContinue, &expires
+				decision.AllowedActions = append([]openlinker.RuntimeResumeAction{openlinker.RuntimeActionContinueExecution}, decision.AllowedActions...)
+			}
+			decisions[index] = decision
 		}
 		serviceWriteJSON(w, http.StatusOK, openlinker.RuntimeResumeResponse{Decisions: decisions})
 	case post && strings.HasPrefix(runtimePath, "/runs/") && strings.HasSuffix(path, "/assignment-ack"):

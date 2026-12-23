@@ -1,0 +1,192 @@
+//go:build linux
+
+package servicehost
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type systemdManager struct {
+	configDir string
+	user      string
+	run       Runner
+}
+
+func newSystemdManager(configDir, username string, run Runner) *systemdManager {
+	return &systemdManager{configDir: configDir, user: username, run: run}
+}
+
+func configurePlatform(host *Host) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve the home directory: %w", err)
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return fmt.Errorf("resolve the user configuration directory: %w", err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve this executable: %w", err)
+	}
+	username := os.Getenv("USER")
+	if current, err := user.Current(); err == nil && current.Username != "" {
+		username = current.Username
+	}
+	host.HomeDir, host.ConfigDir, host.Executable = home, configDir, executable
+	host.Manager = newSystemdManager(configDir, username, runCommand)
+	return nil
+}
+
+func (manager *systemdManager) unit(name string) string {
+	return "openlinker-agent-node-" + name + ".service"
+}
+
+func (manager *systemdManager) UnitPath(name string) string {
+	return filepath.Join(manager.configDir, "systemd", "user", manager.unit(name))
+}
+
+func (manager *systemdManager) LogFile(string) string {
+	return ""
+}
+
+func (manager *systemdManager) LogLocation(name string) string {
+	return "journalctl --user -u " + manager.unit(name)
+}
+
+func (manager *systemdManager) DefaultPath() string {
+	return unitDefaultPath
+}
+
+func systemdEscape(value string, command bool) string {
+	replacements := []string{`\`, `\\`, `"`, `\"`, `%`, `%%`}
+	if command {
+		replacements = append(replacements, `$`, `$$`)
+	}
+	return strings.NewReplacer(replacements...).Replace(value)
+}
+
+func (manager *systemdManager) Unit(spec UnitSpec) ([]byte, error) {
+	if err := validateUnitSpec(spec); err != nil {
+		return nil, err
+	}
+	command := make([]string, 0, len(spec.Arguments)+1)
+	for _, argument := range append([]string{spec.Executable}, spec.Arguments...) {
+		command = append(command, `"`+systemdEscape(argument, true)+`"`)
+	}
+	lines := []string{
+		"[Unit]",
+		"Description=OpenLinker Agent Node (" + spec.Name + ")",
+		"",
+		"[Service]",
+		"Type=simple",
+		"ExecStart=" + strings.Join(command, " "),
+		"WorkingDirectory=" + strings.ReplaceAll(spec.WorkingDirectory, "%", "%%"),
+		`Environment="PATH=` + systemdEscape(spec.Path, false) + `"`,
+		"Restart=on-failure",
+		"RestartSec=5",
+		"TimeoutStopSec=" + strconv.Itoa(int(spec.StopTimeout.Seconds())),
+		"KillMode=mixed",
+		"",
+		"[Install]",
+		"WantedBy=default.target",
+		"",
+	}
+	return []byte(strings.Join(lines, "\n")), nil
+}
+
+func (manager *systemdManager) systemctl(ctx context.Context, required bool, args ...string) (CommandResult, error) {
+	result, err := manager.run(ctx, "systemctl", append([]string{"--user"}, args...)...)
+	if err != nil {
+		return result, err
+	}
+	if required && result.ExitCode != 0 {
+		return result, commandFailure(result, "systemctl --user "+args[0])
+	}
+	return result, nil
+}
+
+func (manager *systemdManager) Start(ctx context.Context, name string) error {
+	if _, err := manager.systemctl(ctx, true, "daemon-reload"); err != nil {
+		return err
+	}
+	_, err := manager.systemctl(ctx, true, "enable", "--now", manager.unit(name))
+	return err
+}
+
+func (manager *systemdManager) Stop(ctx context.Context, name string) error {
+	_, err := manager.systemctl(ctx, false, "disable", "--now", manager.unit(name))
+	return err
+}
+
+func (manager *systemdManager) Restart(ctx context.Context, name string) error {
+	_, err := manager.systemctl(ctx, true, "restart", manager.unit(name))
+	return err
+}
+
+func (manager *systemdManager) Removed(ctx context.Context, name string) error {
+	if _, err := manager.systemctl(ctx, false, "daemon-reload"); err != nil {
+		return err
+	}
+	_, err := manager.systemctl(ctx, false, "reset-failed", manager.unit(name))
+	return err
+}
+
+func (manager *systemdManager) State(ctx context.Context, name string) (UnitState, error) {
+	result, err := manager.systemctl(ctx, true, "show", manager.unit(name), "--property=LoadState,ActiveState,SubState,MainPID,Result,ExecMainStatus")
+	if err != nil {
+		return UnitState{}, err
+	}
+	properties := map[string]string{}
+	for _, line := range strings.Split(result.Output, "\n") {
+		if key, value, found := strings.Cut(strings.TrimSpace(line), "="); found {
+			properties[key] = value
+		}
+	}
+	if properties["LoadState"] == "not-found" {
+		return UnitState{Detail: "not loaded"}, nil
+	}
+	active, sub := properties["ActiveState"], properties["SubState"]
+	state := UnitState{Detail: active}
+	switch active {
+	case "active":
+		state.Active = true
+		if sub != "" {
+			state.Detail = sub
+		}
+	case "activating", "deactivating", "reloading":
+		state.Active = true
+		fallthrough
+	default:
+		if sub != "" && sub != active {
+			state.Detail = active + " (" + sub + ")"
+		}
+	}
+	if pid, err := strconv.Atoi(properties["MainPID"]); err == nil && pid > 0 {
+		state.PID = pid
+	}
+	if outcome := properties["Result"]; outcome != "" && outcome != "success" {
+		state.LastExit = outcome + " (status " + properties["ExecMainStatus"] + ")"
+	}
+	return state, nil
+}
+
+func (manager *systemdManager) Advisories(ctx context.Context) []string {
+	enable := "loginctl enable-linger " + manager.user
+	result, err := manager.run(ctx, "loginctl", "show-user", manager.user, "--property=Linger")
+	if err == nil && result.ExitCode == 0 {
+		switch strings.TrimSpace(result.Output) {
+		case "Linger=yes":
+			return nil
+		case "Linger=no":
+			return []string{"lingering is off for this user: the service stops when you log out and does not start at boot. To keep it running, run: " + enable}
+		}
+	}
+	return []string{"whether lingering is enabled could not be determined; without it the service stops when you log out and does not start at boot. To keep it running, run: " + enable}
+}

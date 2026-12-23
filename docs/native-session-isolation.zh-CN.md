@@ -52,7 +52,10 @@ Provider 排队。锁固定在 `$HOME/.local/state/openlinker-agent-node/host-au
 的挂载与账号关系；这也不是跨设备的分布式锁。
 
 锁从启动客户端之前保持到退出、重试和会话保存结束。等待可取消、计入 Run 超时、
-占用已分配的 slot，并输出一次等待状态。串行模式建议显式设置
+占用已分配的 slot，并输出一次等待状态。默认是一行 `run.message.delta` 文字；设置
+`HOST_AUTH_WAIT_STATUS_EVENT=true` 后，等待中的 Run 还会发一个 `run.status.changed` 事件，
+`status` 和 `phase` 都是 `provider_waiting_host_lock`，只带 Provider 名称，不带路径或身份，
+事件流的其余部分不变。串行模式建议显式设置
 `OPENLINKER_AGENT_NODE_CAPACITY=1`，避免先领取多项任务后在本机空等，让其他 Node
 保留获得派发的机会。程序不擅自覆盖配置的 capacity。等待方每 50ms 重试，**不保证 FIFO
 或公平性**；持续竞争时可能直到超时也未开始执行。
@@ -116,6 +119,7 @@ command 适配器不做隔离。以下选项都加
 | --- | --- |
 | `SESSION_ISOLATION` | Codex/Claude 默认 `native`，`off` 显式关闭 |
 | `HOST_AUTH_CONCURRENCY` | 仅 native：未设置/`serial` 按共享主机 HOME 与 Provider 串行运行 Node 客户端；`client-managed` 显式允许并发 |
+| `HOST_AUTH_WAIT_STATUS_EVENT` | 仅 native，默认 `false`：设为 `true` 时，Run 等待串行放行会多发一个 `run.status.changed` 事件（`provider_waiting_host_lock`）。其他适配器和 `SESSION_ISOLATION=off` 下设为 `true` 会被拒绝 |
 | `SESSION_ROOT` | 私有持久目录，不能在 git 工作树内；默认 `$HOME/.local/state/openlinker-agent-node-sessions` |
 | `SESSION_TEMP_ROOT` | 可选私有临时目录，解析后路径不超过 40 字节 |
 | `SESSION_READ_PATHS` | 为 shell 额外开放的只读代码/库路径 JSON 数组；不能暴露认证、会话和控制目录 |

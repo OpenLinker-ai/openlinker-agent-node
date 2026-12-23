@@ -9,6 +9,8 @@ import (
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/appfiles"
 )
 
+const HostAuthWaitPhase = "provider_waiting_host_lock"
+
 func validateHostAuthConcurrency(c ProviderConfig) error {
 	if c.HostAuthConcurrency == "" {
 		return nil
@@ -73,6 +75,11 @@ func acquireHostAuthPermit(ctx context.Context, c ProviderConfig, emit func(stri
 		if !waiting && emit != nil {
 			if err := emit("run.message.delta", map[string]any{"text": "Waiting for another Node client using this provider to finish (host-auth serial policy)."}); err != nil {
 				return noop, err
+			}
+			if c.HostAuthWaitStatusEvent {
+				if err := emit("run.status.changed", map[string]any{"provider": c.Provider, "status": HostAuthWaitPhase, "phase": HostAuthWaitPhase}); err != nil {
+					return noop, err
+				}
 			}
 		}
 		waiting = true

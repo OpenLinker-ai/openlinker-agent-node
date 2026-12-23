@@ -41,6 +41,9 @@ type Node struct {
 	PublicA2A *PublicA2AServer
 	Logger    *log.Logger
 
+	Store   openlinker.RuntimeStore
+	OnReady func()
+
 	mu       sync.Mutex
 	started  bool
 	done     chan struct{}
@@ -121,6 +124,8 @@ func (node *Node) Start(parent context.Context) (retErr error) {
 		RetryMaximum:      node.RetryMaximum,
 		Handler:           runtimeAdapterHandler{node: node},
 		Logger:            node.Logger,
+		Store:             node.Store,
+		OnReady:           node.readyCallback(),
 	})
 	if err != nil {
 		return err
@@ -153,6 +158,13 @@ func (node *Node) Start(parent context.Context) (retErr error) {
 	node.worker = worker
 	node.mu.Unlock()
 	return worker.Start(node.lifetime)
+}
+
+func (node *Node) readyCallback() func(openlinker.RuntimeReadyPayload) {
+	if node.OnReady == nil {
+		return nil
+	}
+	return func(openlinker.RuntimeReadyPayload) { node.OnReady() }
 }
 
 func (node *Node) newPublicA2AProxy(ctx context.Context) (publicA2AProxy, error) {

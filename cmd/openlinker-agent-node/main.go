@@ -22,6 +22,12 @@ func main() {
 			}
 			return
 		}
+		if os.Args[1] == "service" {
+			if err := serviceMain(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				logger.Fatal(err)
+			}
+			return
+		}
 		if len(os.Args) == 2 && os.Args[1] == "--version" {
 			if _, err := fmt.Fprintln(os.Stdout, agentnode.AgentNodeVersion); err != nil {
 				logger.Fatal("openlinker agent node version output failed")

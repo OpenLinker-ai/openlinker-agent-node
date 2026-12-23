@@ -43,16 +43,19 @@ type CodexAdapter struct {
 	// ContinueOnMaxMessages opts into one same-thread follow-up turn after an
 	// upstream max_messages stop. Off by default.
 	ContinueOnMaxMessages bool
+
+	HostAuthWaitStatusEvent bool
 }
 
 func (a *CodexAdapter) native() *NativeAdapter {
 	a.once.Do(func() {
 		a.adapter = &NativeAdapter{Config: agentexec.ProviderConfig{
 			Provider: "codex", Bin: a.CodexBin, Workspace: a.Workspace,
-			CodexBaseURL:        a.BaseURL,
-			SessionIsolation:    a.SessionIsolation,
-			HostAuthConcurrency: a.HostAuthConcurrency,
-			Sandbox:             a.Sandbox, CodexApproval: a.Approval, Model: a.Model,
+			CodexBaseURL:            a.BaseURL,
+			SessionIsolation:        a.SessionIsolation,
+			HostAuthConcurrency:     a.HostAuthConcurrency,
+			HostAuthWaitStatusEvent: a.HostAuthWaitStatusEvent,
+			Sandbox:                 a.Sandbox, CodexApproval: a.Approval, Model: a.Model,
 			WebSearch: a.WebSearch, CodexImageInput: a.ImageInput, CodexFileInput: a.FileInput, CodexImageInputDoH: a.ImageInputDoH,
 			CodexImageInputTrustedSources: a.ImageTrustedSources, CodexImageInputTrustedOnly: a.ImageTrustedOnly,
 			CodexImageInputCAFile: a.ImageCAFile,

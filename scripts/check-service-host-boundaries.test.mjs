@@ -39,6 +39,7 @@ test("the service host stays outside the SDK, the Node host and the public leave
   await file(join(root, "pkg/adapters/value.go"), `package adapters\nimport _ "${leaf}"\nconst Value = 1\n`);
   await file(join(root, "pkg/adapters/appfiles/value.go"), "package appfiles\nconst Value = 1\n");
   await file(join(root, "internal/agentnode/node.go"), `package agentnode\nimport _ "${sdk}"\nconst Value = 1\n`);
+  await file(join(root, "internal/agentnode/policy/policy.go"), "package policy\nconst Value = 1\n");
   const commandPath = join(root, "cmd/fixture/main.go");
   await file(commandPath, `package main\nimport (\n _ "${nodeModule}/internal/agentnode"\n "${nodeModule}/internal/servicehost"\n _ "${sdk}"\n)\nfunc main() { _ = servicehost.Value }\n`);
   const servicePath = join(root, "internal/servicehost/host.go");
@@ -61,8 +62,10 @@ test("the service host stays outside the SDK, the Node host and the public leave
 
   await serviceHost(`import _ "${sdk}"`);
   assert.throws(() => check(), /forbidden service host package: github\.com\/OpenLinker-ai\/openlinker-go/, "the service host must not reach the SDK store or Worker");
+  await serviceHost(`import _ "${nodeModule}/internal/agentnode/policy"`);
+  assert.throws(() => check(), /forbidden service host package: .*\/internal\/agentnode\/policy/, "the service host must not reach the Node host");
   await serviceHost(`import _ "${nodeModule}/internal/agentnode"`);
-  assert.throws(() => check(), /forbidden service host package: .*\/internal\/agentnode/, "the service host must not reach the Node host");
+  assert.throws(() => check(), /forbidden service host package/, "the Node host must not carry the SDK into the service host");
   await serviceHost();
   check();
 
