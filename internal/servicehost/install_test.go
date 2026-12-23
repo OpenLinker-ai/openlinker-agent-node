@@ -615,3 +615,24 @@ func TestInstallHonorsCancellationWhileWaiting(t *testing.T) {
 	}
 	assertRolledBack(t, fixture, "alpha")
 }
+
+func TestFailedInstallStillReportsTheExecutableWarning(t *testing.T) {
+	fixture := newTestHost(t)
+	fixture.reportOnStart(PhaseStarting, PhaseExited)
+	report, err := fixture.Install(context.Background(), InstallOptions{
+		Name: "alpha", EnvFile: fixture.envFile(t, "TEST_EXECUTABLE=claude", testDataDirKey+"="+fixture.dataDir("alpha")),
+	})
+	if !errors.Is(err, ErrStartFailed) {
+		t.Fatalf("install error = %v", err)
+	}
+	if len(report.Warnings) != 1 || !strings.Contains(report.Warnings[0], "claude") || !strings.Contains(report.Warnings[0], "PATH") {
+		t.Fatalf("a failed install dropped the warning that explains it: %v", report.Warnings)
+	}
+	fixture.manager.startErr = errors.New("bootstrap failed")
+	report, err = fixture.Install(context.Background(), InstallOptions{
+		Name: "beta", EnvFile: fixture.envFile(t, "TEST_EXECUTABLE=claude", testDataDirKey+"="+fixture.dataDir("beta")),
+	})
+	if !errors.Is(err, ErrStartFailed) || len(report.Warnings) != 1 {
+		t.Fatalf("a failed start dropped the warning: %v %v", report.Warnings, err)
+	}
+}

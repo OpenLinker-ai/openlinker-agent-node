@@ -456,6 +456,37 @@ func TestServiceLifecycleWithCompiledNode(t *testing.T) {
 		reopenStore(t, dataDir)
 	})
 
+	t.Run("a failed install prints the warning that explains it", func(t *testing.T) {
+		sandbox := newServiceSandbox(t, binary)
+		core := newServiceTestCore(t)
+		dataDir := filepath.Join(sandbox.home, "runtime", "missing-provider")
+		source := sandbox.envFile(
+			"OPENLINKER_URL="+core.server.URL,
+			"OPENLINKER_AGENT_ID="+serviceTestAgentID,
+			"OPENLINKER_AGENT_TOKEN="+serviceTestToken,
+			"OPENLINKER_AGENT_NODE_DATA_DIR="+dataDir,
+			"OPENLINKER_AGENT_NODE_TRANSPORT=pull",
+			"OPENLINKER_AGENT_NODE_ADAPTER=claude",
+			"OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off",
+			"OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE="+sandbox.home,
+			"OPENLINKER_AGENT_NODE_CLAUDE_BIN=provider-that-is-not-installed",
+			"PATH="+serviceUnitPath,
+		)
+		stdout, stderr, err := sandbox.command("install", "--name", "alpha", "--env-file", source)
+		if !errors.Is(err, servicehost.ErrStartFailed) || stdout != "" {
+			t.Fatalf("install with a missing provider = %v %q\nlogs: %s", err, stdout, sandbox.logs("alpha"))
+		}
+		if !strings.Contains(stderr, "warning:") || !strings.Contains(stderr, "provider-that-is-not-installed") || !strings.Contains(stderr, "PATH") {
+			t.Fatalf("the failed install did not print the PATH warning: %q", stderr)
+		}
+		if core.discoveryRequests.Load() != 0 {
+			t.Fatal("a Node without its provider reached the platform")
+		}
+		if _, err := os.Stat(sandbox.manager.UnitPath("alpha")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the unit survived the rollback: %v", err)
+		}
+	})
+
 	t.Run("a second instance cannot reuse an installed data directory", func(t *testing.T) {
 		sandbox := newServiceSandbox(t, binary)
 		core := newServiceTestCore(t)
