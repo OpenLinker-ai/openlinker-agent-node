@@ -294,8 +294,11 @@ func (evidence *acceptanceEvidence) write(t *testing.T) {
 	} else {
 		evidence.Outcome = "failed"
 	}
-	raw, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(evidence); err != nil {
 		t.Errorf("encode the acceptance record: %v", err)
 		return
 	}
@@ -304,7 +307,7 @@ func (evidence *acceptanceEvidence) write(t *testing.T) {
 		return
 	}
 	name := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name()) + "-" + runtime.GOOS + ".json"
-	if err := os.WriteFile(filepath.Join(dir, name), append(raw, '\n'), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), encoded.Bytes(), 0o600); err != nil {
 		t.Errorf("write the acceptance record: %v", err)
 	}
 }

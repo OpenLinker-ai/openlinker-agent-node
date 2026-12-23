@@ -3,6 +3,7 @@ package servicehost
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 )
@@ -88,4 +89,44 @@ func quoted(value string) bool {
 	}
 	first, last := value[0], value[len(value)-1]
 	return first == last && (first == '"' || first == '\'')
+}
+
+var inheritedVariables = map[string]bool{
+	"HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "PATH": true, "TMPDIR": true, "LANG": true, "TZ": true,
+}
+
+var inheritedLinuxVariables = map[string]bool{
+	"XDG_CONFIG_HOME": true, "XDG_RUNTIME_DIR": true, "DBUS_SESSION_BUS_ADDRESS": true,
+}
+
+func InheritedVariable(name string) bool {
+	if inheritedVariables[name] || strings.HasPrefix(name, "LC_") {
+		return true
+	}
+	return runtime.GOOS == "linux" && inheritedLinuxVariables[name]
+}
+
+func RunEnvironment(inherited []string, service Environment) []string {
+	values := map[string]string{}
+	var order []string
+	set := func(name, value string) {
+		if _, known := values[name]; !known {
+			order = append(order, name)
+		}
+		values[name] = value
+	}
+	for _, entry := range inherited {
+		name, value, found := strings.Cut(entry, "=")
+		if found && InheritedVariable(name) {
+			set(name, value)
+		}
+	}
+	for _, name := range service.keys {
+		set(name, service.values[name])
+	}
+	result := make([]string, 0, len(order))
+	for _, name := range order {
+		result = append(result, name+"="+values[name])
+	}
+	return result
 }

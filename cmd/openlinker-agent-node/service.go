@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,10 +21,7 @@ import (
 
 const serviceUsage = "usage: openlinker-agent-node service install --name <name> --env-file <file> | service run --name <name> | service status [--name <name>] [--json] | service restart --name <name> | service uninstall --name <name> [--purge-env]"
 
-const (
-	serviceStopMargin  = 10 * time.Second
-	nodeVariablePrefix = "OPENLINKER_"
-)
+const serviceStopMargin = 10 * time.Second
 
 type serviceArguments struct {
 	command  string
@@ -84,30 +82,68 @@ func parseServiceArguments(args []string) (serviceArguments, error) {
 	return parsed, nil
 }
 
-func configureServiceHost(host *servicehost.Host) {
-	home := host.HomeDir
-	host.DataDirKey = agentnode.DataDirEnvironment
-	host.StopTimeout = agentnode.ProcessShutdownTimeout + serviceStopMargin
-	host.Validate = func(environment servicehost.Environment) (servicehost.Settings, error) {
-		node, err := agentnode.NewFromLookup(func(key string) string {
-			if value, ok := environment.Lookup(key); ok {
-				return value
-			}
-			if key == "HOME" {
-				return home
-			}
-			return ""
-		})
-		if err != nil {
-			return servicehost.Settings{}, err
+var validationDirectory sync.Mutex
+
+func serviceLookup(host *servicehost.Host, environment servicehost.Environment) agentnode.EnvLookup {
+	base := host.BaseEnvironment()
+	return func(key string) string {
+		if value, ok := environment.Lookup(key); ok {
+			return value
 		}
-		return servicehost.Settings{DataDir: node.DataDir, Executable: node.AdapterExecutable()}, nil
+		return base[key]
 	}
 }
 
+func validateServiceConfiguration(host *servicehost.Host, environment servicehost.Environment) (*agentnode.Node, error) {
+	validationDirectory.Lock()
+	defer validationDirectory.Unlock()
+	previous, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("resolve the current directory: %v", err)
+	}
+	if err := os.Chdir(host.HomeDir); err != nil {
+		return nil, fmt.Errorf("the service working directory (the home directory) is not available: %v", err)
+	}
+	node, err := agentnode.NewFromLookup(serviceLookup(host, environment))
+	if restoreErr := os.Chdir(previous); restoreErr != nil && err == nil {
+		err = fmt.Errorf("return to the current directory: %v", restoreErr)
+	}
+	return node, err
+}
+
+func configureServiceHost(host *servicehost.Host) {
+	host.DataDirKey = agentnode.DataDirEnvironment
+	host.StopTimeout = agentnode.ProcessShutdownTimeout + serviceStopMargin
+	host.Validate = func(environment servicehost.Environment) (servicehost.Settings, error) {
+		node, err := validateServiceConfiguration(host, environment)
+		if err != nil {
+			return servicehost.Settings{}, err
+		}
+		setting, executable := node.AdapterExecutable()
+		return servicehost.Settings{DataDir: node.DataDir, Executable: executable, ExecutableSetting: setting}, nil
+	}
+}
+
+func serviceSignals() (chan os.Signal, func()) {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	return signals, func() { signal.Stop(signals) }
+}
+
 func serviceMain(args []string, stdout, stderr io.Writer) error {
-	if _, err := parseServiceArguments(args); err != nil {
+	parsed, err := parseServiceArguments(args)
+	if err != nil {
 		return err
+	}
+	if parsed.command == "run" {
+		signals, stop := serviceSignals()
+		defer stop()
+		host, err := servicehost.New()
+		if err != nil {
+			return err
+		}
+		configureServiceHost(host)
+		return serviceRunInstalled(host, parsed.name, log.New(stderr, "", log.LstdFlags), signals)
 	}
 	host, err := servicehost.New()
 	if err != nil {
@@ -128,7 +164,9 @@ func serviceCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	case "install":
 		return serviceInstall(ctx, parsed, stdout, stderr, host)
 	case "run":
-		return serviceRunInstalled(host, parsed.name, log.New(stderr, "", log.LstdFlags))
+		signals, stop := serviceSignals()
+		defer stop()
+		return serviceRunInstalled(host, parsed.name, log.New(stderr, "", log.LstdFlags), signals)
 	case "status":
 		return serviceStatus(ctx, parsed, stdout, host)
 	case "restart":
@@ -244,66 +282,77 @@ func serviceStatus(ctx context.Context, parsed serviceArguments, stdout io.Write
 	return err
 }
 
-func serviceRunInstalled(host *servicehost.Host, name string, logger *log.Logger) error {
+func stopRequested(signals <-chan os.Signal) bool {
+	select {
+	case <-signals:
+		return true
+	default:
+		return false
+	}
+}
+
+func serviceRunInstalled(host *servicehost.Host, name string, logger *log.Logger, signals chan os.Signal) error {
 	run, err := host.OpenRun(name)
 	if err != nil {
 		return err
 	}
-	fail := func(reason string, err error) error {
+	fail := func(reason servicehost.Reason, err error) error {
 		run.Report(servicehost.PhaseExited, reason)
 		return err
 	}
-	environment := run.Environment()
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if _, configured := environment.Lookup(key); configured || !strings.HasPrefix(key, nodeVariablePrefix) {
-			continue
-		}
-		if err := os.Unsetenv(key); err != nil {
-			return fail("the service environment could not be applied", fmt.Errorf("clear inherited %s: %v", key, err))
-		}
+	if stopRequested(signals) {
+		run.Report(servicehost.PhaseExited, servicehost.ReasonStopped)
+		return nil
 	}
-	for _, key := range environment.Keys() {
-		value, _ := environment.Lookup(key)
+	if !run.MayServe() {
+		run.Report(servicehost.PhaseExited, servicehost.ReasonInstallIncomplete)
+		logger.Printf("openlinker agent node: the install of service %s did not finish; not serving. Run \"openlinker-agent-node service uninstall --name %s\" and install again", name, name)
+		return nil
+	}
+	environment := servicehost.RunEnvironment(os.Environ(), run.Environment())
+	os.Clearenv()
+	for _, entry := range environment {
+		key, value, _ := strings.Cut(entry, "=")
 		if err := os.Setenv(key, value); err != nil {
-			return fail("the service environment could not be applied", fmt.Errorf("apply %s from %s: %v", key, servicehost.EnvFileName, err))
+			return fail(servicehost.ReasonEnvironmentRejected, fmt.Errorf("apply %s from %s: %v", key, servicehost.EnvFileName, err))
 		}
 	}
-	run.Report(servicehost.PhaseStarting, "")
+	run.Report(servicehost.PhaseStarting, servicehost.ReasonNone)
 	node, err := agentnode.NewFromEnv()
 	if err != nil {
-		return fail("configuration: "+err.Error(), fmt.Errorf("openlinker agent node config: %v", err))
+		return fail(servicehost.ReasonConfigurationInvalid, fmt.Errorf("openlinker agent node config: %v", err))
 	}
 	if err := servicehost.RequireAbsoluteDataDir(agentnode.DataDirEnvironment, node.DataDir); err != nil {
-		return fail(err.Error(), err)
+		return fail(servicehost.ReasonDataDirNotAbsolute, err)
+	}
+	if stopRequested(signals) {
+		run.Report(servicehost.PhaseExited, servicehost.ReasonStopped)
+		return nil
 	}
 	store, err := openlinker.OpenFileRuntimeStore(node.DataDir)
 	if errors.Is(err, openlinker.ErrDataDirLocked) {
-		return fail("the data directory is in use by another process", errors.New("openlinker agent node: the data directory is in use by another process"))
+		return fail(servicehost.ReasonDataDirInUse, errors.New("openlinker agent node: the data directory is in use by another process"))
 	}
 	if err != nil {
-		return fail("the data directory could not be opened: "+err.Error(), fmt.Errorf("openlinker agent node: open the data directory: %v", err))
+		return fail(servicehost.ReasonDataDirUnavailable, fmt.Errorf("openlinker agent node: open the data directory: %v", err))
 	}
-	run.Report(servicehost.PhaseLocked, "")
+	run.Report(servicehost.PhaseLocked, servicehost.ReasonNone)
 	node.Store = store
-	node.OnReady = func() { run.Report(servicehost.PhaseReady, "") }
+	node.OnReady = func() { run.Report(servicehost.PhaseReady, servicehost.ReasonNone) }
 	node.Logger = logger
 
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signals)
 	err = node.Serve(signals)
 	var timeout *agentnode.ShutdownTimeoutError
 	if errors.As(err, &timeout) {
-		return fail("shutdown timed out: "+timeout.Err.Error(), fmt.Errorf("openlinker agent node shutdown timed out: %v", timeout.Err))
+		return fail(servicehost.ReasonShutdownTimeout, fmt.Errorf("openlinker agent node shutdown timed out: %v", timeout.Err))
 	}
 	closeErr := store.Close()
 	if err != nil {
-		return fail("stopped: "+err.Error(), fmt.Errorf("openlinker agent node stopped: %v", err))
+		return fail(servicehost.ReasonStartFailed, fmt.Errorf("openlinker agent node stopped: %v", err))
 	}
 	if closeErr != nil {
-		return fail("stopped: "+closeErr.Error(), fmt.Errorf("openlinker agent node store close: %v", closeErr))
+		return fail(servicehost.ReasonStartFailed, fmt.Errorf("openlinker agent node store close: %v", closeErr))
 	}
-	run.Report(servicehost.PhaseExited, "stopped")
+	run.Report(servicehost.PhaseExited, servicehost.ReasonStopped)
 	return nil
 }

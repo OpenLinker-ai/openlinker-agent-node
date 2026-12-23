@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/appfiles"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 )
 
 const maximumSymlinks = 255
@@ -48,48 +48,80 @@ func readEnvironmentFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func canonicalPath(path string) string {
+type resolvedPath struct {
+	existing string
+	missing  []string
+}
+
+func resolvePath(path string) (resolvedPath, error) {
 	separator := string(filepath.Separator)
 	remaining := strings.Split(filepath.Clean(path), separator)
-	resolved := separator
+	resolved := resolvedPath{existing: separator}
 	for links := 0; len(remaining) > 0; {
 		part := remaining[0]
 		remaining = remaining[1:]
 		if part == "" || part == "." {
 			continue
 		}
-		if part == ".." {
-			resolved = filepath.Dir(resolved)
+		if len(resolved.missing) > 0 {
+			resolved.missing = append(resolved.missing, part)
 			continue
 		}
-		candidate := filepath.Join(resolved, part)
+		if part == ".." {
+			resolved.existing = filepath.Dir(resolved.existing)
+			continue
+		}
+		candidate := filepath.Join(resolved.existing, part)
 		info, err := os.Lstat(candidate)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			resolved = candidate
+		if errors.Is(err, os.ErrNotExist) {
+			resolved.missing = append(resolved.missing, part)
+			continue
+		}
+		if err != nil {
+			return resolvedPath{}, fmt.Errorf("inspect %s: %w", candidate, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved.existing = candidate
 			continue
 		}
 		target, err := os.Readlink(candidate)
 		if links++; err != nil || links > maximumSymlinks {
-			return filepath.Clean(path)
+			return resolvedPath{}, fmt.Errorf("resolve %s: too many or unreadable symbolic links", candidate)
 		}
 		if filepath.IsAbs(target) {
-			resolved = separator
+			resolved.existing = separator
 		}
 		remaining = append(strings.Split(filepath.Clean(target), separator), remaining...)
 	}
-	return resolved
+	return resolved, nil
 }
 
-func sameDirectory(first, second string) bool {
-	if !filepath.IsAbs(first) || !filepath.IsAbs(second) {
-		return false
+func sameDirectory(first, second string) (bool, error) {
+	left, err := resolvePath(first)
+	if err != nil {
+		return false, err
 	}
-	if canonicalPath(first) == canonicalPath(second) {
-		return true
+	right, err := resolvePath(second)
+	if err != nil {
+		return false, err
 	}
-	firstInfo, firstErr := os.Stat(first)
-	secondInfo, secondErr := os.Stat(second)
-	return firstErr == nil && secondErr == nil && os.SameFile(firstInfo, secondInfo)
+	if len(left.missing) != len(right.missing) {
+		return false, nil
+	}
+	for index := range left.missing {
+		if !strings.EqualFold(left.missing[index], right.missing[index]) {
+			return false, nil
+		}
+	}
+	leftInfo, err := os.Stat(left.existing)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", left.existing, err)
+	}
+	rightInfo, err := os.Stat(right.existing)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", right.existing, err)
+	}
+	return os.SameFile(leftInfo, rightInfo), nil
 }
 
 func (host *Host) rejectSharedDataDir(name, dataDir string) error {
@@ -98,7 +130,14 @@ func (host *Host) rejectSharedDataDir(name, dataDir string) error {
 		return err
 	}
 	for _, other := range names {
-		if other == name || !pathExists(host.Manager.UnitPath(other)) {
+		if other == name {
+			continue
+		}
+		installed, err := pathPresent(host.Manager.UnitPath(other))
+		if err != nil {
+			return fmt.Errorf("installed service %q cannot be inspected, so its data directory cannot be compared: %w", other, err)
+		}
+		if !installed {
 			continue
 		}
 		raw, err := os.ReadFile(host.EnvPath(other))
@@ -110,14 +149,23 @@ func (host *Host) rejectSharedDataDir(name, dataDir string) error {
 			return fmt.Errorf("the configuration of installed service %q cannot be read, so its data directory cannot be compared: %w", other, err)
 		}
 		otherDataDir, _ := environment.Lookup(host.DataDirKey)
-		if sameDirectory(dataDir, strings.TrimSpace(otherDataDir)) {
+		otherDataDir = strings.TrimSpace(otherDataDir)
+		if !filepath.IsAbs(otherDataDir) {
+			return fmt.Errorf("installed service %q has no absolute %s, so its data directory cannot be compared; fix or uninstall it first", other, host.DataDirKey)
+		}
+		same, err := sameDirectory(dataDir, otherDataDir)
+		if err != nil {
+			return fmt.Errorf("the data directory of installed service %q cannot be compared: %w", other, err)
+		}
+		if same {
 			return fmt.Errorf("%w: service %q already uses it; two Workers never share a data directory", ErrDataDirConflict, other)
 		}
 	}
 	return nil
 }
 
-func (host *Host) executableWarning(environment Environment, executable string) (string, bool) {
+func (host *Host) executableWarning(environment Environment, settings Settings) (string, bool) {
+	executable := settings.Executable
 	if executable == "" || filepath.IsAbs(executable) {
 		return "", false
 	}
@@ -128,21 +176,52 @@ func (host *Host) executableWarning(environment Environment, executable string) 
 	if !strings.ContainsRune(executable, filepath.Separator) && foundOnPath(executable, searchPath) {
 		return "", false
 	}
-	return fmt.Sprintf("%q is not an absolute path and was not found on the service PATH (%s); a background service does not inherit the PATH of your shell. Use an absolute path, or set PATH in the env file.", executable, searchPath), true
+	setting := settings.ExecutableSetting
+	if setting == "" {
+		setting = "the adapter"
+	}
+	return fmt.Sprintf("the executable configured by %s (or its default) is not an absolute path and was not found on the service PATH; a background service does not inherit the PATH of your shell. Use an absolute path, or set PATH in the env file.", setting), true
 }
 
 func prepareLogFile(path string) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err := ensurePrivateDirectory(dir); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrUnsafePath, path)
+		}
+		if !providersession.OwnedByCurrentUser(info) {
+			return fmt.Errorf("%w: %s is not owned by the current user", ErrUnsafePath, path)
+		}
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollow, 0o600)
 	if err != nil {
 		return err
 	}
-	return file.Close()
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.Mode().IsRegular() || !providersession.OwnedByCurrentUser(opened) {
+		return fmt.Errorf("%w: %s is not a regular file owned by the current user", ErrUnsafePath, path)
+	}
+	return file.Chmod(0o600)
 }
 
 func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallReport, error) {
@@ -168,8 +247,35 @@ func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallR
 	if err := RequireAbsoluteDataDir(host.DataDirKey, settings.DataDir); err != nil {
 		return InstallReport{}, err
 	}
+	release, err := host.lockManagement()
+	if err != nil {
+		return InstallReport{}, err
+	}
+	defer release()
+	return host.installLocked(ctx, name, raw, environment, settings)
+}
+
+func (host *Host) installLocked(ctx context.Context, name string, raw []byte, environment Environment, settings Settings) (InstallReport, error) {
+	dir := host.ServiceDir(name)
+	dirPresent, err := host.serviceDirPresent(name)
+	if err != nil {
+		return InstallReport{}, err
+	}
+	if dirPresent {
+		pending, _, err := pendingInstallState(dir)
+		if err != nil {
+			return InstallReport{}, err
+		}
+		if pending {
+			return InstallReport{}, incompleteError(name)
+		}
+	}
 	unitPath := host.Manager.UnitPath(name)
-	if pathExists(unitPath) {
+	unitPresent, err := pathPresent(unitPath)
+	if err != nil {
+		return InstallReport{}, err
+	}
+	if unitPresent {
 		return InstallReport{}, fmt.Errorf("%w: %q; uninstall it first, or use \"service restart\"", ErrAlreadyInstalled, name)
 	}
 	if err := host.rejectSharedDataDir(name, settings.DataDir); err != nil {
@@ -181,27 +287,20 @@ func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallR
 		Arguments:        []string{"service", "run", "--name", name},
 		WorkingDirectory: host.HomeDir,
 		Path:             host.Manager.DefaultPath(),
+		HomeDir:          host.HomeDir,
+		ConfigDir:        host.ConfigDir,
 		StopTimeout:      host.StopTimeout,
 	})
 	if err != nil {
 		return InstallReport{}, err
 	}
 	report := InstallReport{Name: name, UnitPath: unitPath, EnvPath: host.EnvPath(name), LogLocation: host.Manager.LogLocation(name)}
-	if warning, ok := host.executableWarning(environment, settings.Executable); ok {
+	if warning, ok := host.executableWarning(environment, settings); ok {
 		report.Warnings = append(report.Warnings, warning)
 	}
-
-	dir := host.ServiceDir(name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return InstallReport{}, err
+	if err := prepareLogFile(host.Manager.LogFile(name)); err != nil {
+		return InstallReport{}, fmt.Errorf("prepare the service log: %w", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return InstallReport{}, err
-	}
-	if err := appfiles.WritePrivateFile(report.EnvPath, raw); err != nil {
-		return InstallReport{}, fmt.Errorf("write %s: %w", EnvFileName, err)
-	}
-	clearStartFiles(dir)
 	startID, err := host.NewStartID()
 	if err != nil {
 		return InstallReport{}, err
@@ -209,16 +308,35 @@ func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallR
 	if !validStartID(startID) {
 		return InstallReport{}, errors.New("the start identifier is malformed")
 	}
-	if err := appfiles.WritePrivateFile(filepath.Join(dir, startRequestName), []byte(startID+"\n")); err != nil {
+
+	if err := ensurePrivateDirectory(dir); err != nil {
 		return InstallReport{}, err
 	}
-	if err := prepareLogFile(host.Manager.LogFile(name)); err != nil {
-		clearStartFiles(dir)
-		return InstallReport{}, fmt.Errorf("prepare the service log: %w", err)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return InstallReport{}, err
 	}
-	if err := appfiles.WritePrivateFile(unitPath, unit); err != nil {
+	if err := host.write(report.EnvPath, raw); err != nil {
+		return InstallReport{}, fmt.Errorf("write %s: %w", EnvFileName, err)
+	}
+	clearStartFiles(dir)
+	unpublish := func(cause error) (InstallReport, error) {
 		clearStartFiles(dir)
-		return InstallReport{}, fmt.Errorf("write the service unit: %w", err)
+		_ = os.Remove(filepath.Join(dir, pendingInstallName))
+		return InstallReport{}, cause
+	}
+	pending, err := encodePendingInstall(startID)
+	if err != nil {
+		return unpublish(err)
+	}
+	if err := host.write(filepath.Join(dir, pendingInstallName), pending); err != nil {
+		return unpublish(fmt.Errorf("record the pending install: %w", err))
+	}
+	if err := host.write(filepath.Join(dir, startRequestName), []byte(startID+"\n")); err != nil {
+		return unpublish(err)
+	}
+	if err := host.write(unitPath, unit); err != nil {
+		_ = os.Remove(unitPath)
+		return unpublish(fmt.Errorf("write the service unit: %w", err))
 	}
 	if err := host.Manager.Start(ctx, name); err != nil {
 		return InstallReport{Warnings: report.Warnings}, host.rollback(ctx, name, err)
@@ -227,67 +345,130 @@ func (host *Host) Install(ctx context.Context, options InstallOptions) (InstallR
 	if err != nil {
 		return InstallReport{Warnings: report.Warnings}, host.rollback(ctx, name, err)
 	}
+	if err := os.Remove(filepath.Join(dir, pendingInstallName)); err != nil {
+		return InstallReport{Warnings: report.Warnings}, host.rollback(ctx, name, fmt.Errorf("the install could not be committed: %w", err))
+	}
 	clearStartFiles(dir)
 	report.Connected = connected
 	report.Warnings = append(report.Warnings, host.Manager.Advisories(ctx)...)
 	return report, nil
 }
 
+func incompleteError(name string) error {
+	return fmt.Errorf("%w: %q; run \"openlinker-agent-node service uninstall --name %s\" and install again", ErrInstallIncomplete, name, name)
+}
+
+type confirmation int
+
+const (
+	confirmationPending confirmation = iota
+	confirmationHeld
+	confirmationForeign
+)
+
+func (host *Host) observeManager(ctx context.Context, name string, reporter marker) (confirmation, string) {
+	state, err := host.Manager.State(ctx, name)
+	switch {
+	case err != nil:
+		return confirmationPending, "it could not be asked: " + err.Error()
+	case !state.Active:
+		return confirmationPending, "it reports the service as " + state.Detail
+	case state.PID <= 0:
+		return confirmationPending, "it reports no process (" + state.Detail + ")"
+	case state.PID != reporter.PID:
+		return confirmationForeign, fmt.Sprintf("another process (pid %d) answered for this start while the service manager runs pid %d", reporter.PID, state.PID)
+	}
+	return confirmationHeld, ""
+}
+
 func (host *Host) awaitStart(ctx context.Context, name, dir, startID string) (bool, error) {
 	deadline := host.Now().Add(host.StartTimeout)
-	locked, pid := false, 0
+	var reporter *marker
+	managerAnswer := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, fmt.Errorf("the install was interrupted: %v", err)
 		}
-		if current, found := readMarker(dir, startID); found {
-			pid = current.PID
-			switch current.Phase {
-			case PhaseExited:
-				return false, exitedError(current)
-			case PhaseReady:
-				return true, host.confirmProcess(ctx, name, pid)
-			case PhaseLocked:
-				locked = true
+		expired := !host.Now().Before(deadline)
+		current, found := readMarker(dir, startID)
+		if found {
+			if reporter == nil {
+				first := current
+				reporter = &first
 			}
-			if pid > 0 && !host.ProcessAlive(pid) {
+			if current.PID != reporter.PID || current.RunID != reporter.RunID {
+				return false, errors.New("the reporting process changed during confirmation")
+			}
+			if current.Phase == PhaseExited {
+				return false, exitedError(current)
+			}
+			if current.PID <= 0 || !host.ProcessAlive(current.PID) {
 				if again, ok := readMarker(dir, startID); ok && again.Phase == PhaseExited {
 					return false, exitedError(again)
 				}
 				return false, errors.New("the service process exited without reporting why; see the service log")
 			}
+			if current.Phase == PhaseReady || current.Phase == PhaseLocked {
+				outcome, answer := host.observeManager(ctx, name, current)
+				if outcome == confirmationForeign {
+					return false, errors.New(answer)
+				}
+				managerAnswer = answer
+				if outcome == confirmationHeld && (current.Phase == PhaseReady || expired) {
+					return host.commitStart(ctx, dir, startID, current)
+				}
+			}
 		}
-		if !host.Now().Before(deadline) {
+		if expired {
 			break
 		}
 		host.Sleep(host.PollInterval)
 	}
-	if !locked {
+	if reporter == nil {
 		return false, fmt.Errorf("the service did not take the data directory lock within %s", host.StartTimeout)
 	}
-	return false, host.confirmProcess(ctx, name, pid)
+	if managerAnswer == "" {
+		return false, fmt.Errorf("the service did not take the data directory lock within %s", host.StartTimeout)
+	}
+	return false, fmt.Errorf("the service manager did not confirm a running service within %s: %s", host.StartTimeout, managerAnswer)
+}
+
+func (host *Host) commitStart(ctx context.Context, dir, startID string, confirmed marker) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("the install was interrupted: %v", err)
+	}
+	latest, found := readMarker(dir, startID)
+	if !found || latest.PID != confirmed.PID || latest.RunID != confirmed.RunID {
+		return false, errors.New("the reporting process changed during confirmation")
+	}
+	if latest.Phase == PhaseExited {
+		return false, exitedError(latest)
+	}
+	if latest.Phase != PhaseReady && latest.Phase != PhaseLocked {
+		return false, errors.New("the service reported an unexpected state during confirmation")
+	}
+	if !host.ProcessAlive(latest.PID) {
+		return false, errors.New("the service process exited without reporting why; see the service log")
+	}
+	return latest.Phase == PhaseReady, nil
 }
 
 func exitedError(value marker) error {
-	if value.Reason == "" {
+	if value.Reason == ReasonNone {
 		return errors.New("the service exited")
 	}
-	return fmt.Errorf("the service exited: %s", value.Reason)
-}
-
-func (host *Host) confirmProcess(ctx context.Context, name string, pid int) error {
-	state, err := host.Manager.State(ctx, name)
-	if err != nil || state.PID == 0 || pid == 0 || state.PID == pid {
-		return nil
-	}
-	return fmt.Errorf("another process (pid %d) answered for this start while the service manager runs pid %d", pid, state.PID)
+	return fmt.Errorf("the service exited: %s", value.Reason.Description())
 }
 
 func (host *Host) rollback(ctx context.Context, name string, cause error) error {
+	dir := host.ServiceDir(name)
 	stopErr := host.stopAndRemove(context.WithoutCancel(ctx), name)
-	clearStartFiles(host.ServiceDir(name))
+	clearStartFiles(dir)
 	if stopErr != nil {
 		return fmt.Errorf("%w: %v; %w: %v; run \"openlinker-agent-node service uninstall --name %s\" once the service manager responds", ErrStartFailed, cause, ErrRollbackIncomplete, stopErr, name)
 	}
-	return fmt.Errorf("%w: %v; the service unit was removed and %s was kept", ErrStartFailed, cause, host.EnvPath(name))
+	if err := os.Remove(filepath.Join(dir, pendingInstallName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %v; %w: %v; run \"openlinker-agent-node service uninstall --name %s\"", ErrStartFailed, cause, ErrRollbackIncomplete, err, name)
+	}
+	return fmt.Errorf("%w: %v; the service unit was removed and %s was kept (logs: %s)", ErrStartFailed, cause, host.EnvPath(name), host.Manager.LogLocation(name))
 }

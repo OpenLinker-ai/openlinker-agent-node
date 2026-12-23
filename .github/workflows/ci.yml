@@ -58,10 +58,18 @@ jobs:
       - name: Install, run, kill, roll back and uninstall a real user service
         env:
           OPENLINKER_TEST_SERVICE_ACCEPTANCE: install-real-user-service
+          OPENLINKER_TEST_SERVICE_EVIDENCE_DIR: ${{ runner.temp }}/service-acceptance-evidence
         run: |
-          export OPENLINKER_TEST_NATIVE_SANDBOX_BIN="$PWD/tools/native-sandbox/node_modules/.bin/srt"
           export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude)"
           bash scripts/test-service-acceptance.sh
+      - name: Keep the service acceptance record
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: service-acceptance-${{ matrix.os }}
+          path: ${{ runner.temp }}/service-acceptance-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
   test:
     runs-on: ubuntu-latest

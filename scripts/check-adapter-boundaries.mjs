@@ -98,6 +98,16 @@ export function checkAdapterBoundaries(root, { targets = platforms, environment 
         }
         results.push({ target, cgo_enabled: CGO_ENABLED, scope: pattern, packages: packages.length });
       }
+      if (hasServiceHost) {
+        const hostPackages = jsonObjects(go(["list", "-deps", "-test", "-mod=readonly", "-json", serviceHostScope], platform));
+        for (const entry of hostPackages) {
+          assert.ok(!entry.Error && !entry.DepsErrors?.length && !entry.Incomplete, `unresolved service host package: ${entry.ImportPath}`);
+          assert.ok(typeof entry.ImportPath === "string" && entry.ImportPath.length > 0, "missing service host package identity");
+          const importPath = entry.ImportPath.split(" ")[0];
+          assert.ok(!serviceHostForbidden.some((prefix) => within(importPath, prefix)), `forbidden service host package: ${importPath}`);
+        }
+        serviceHostResults.push({ target, cgo_enabled: CGO_ENABLED, scope: serviceHostScope, packages: hostPackages.length });
+      }
     }
     // Test helpers may legitimately appear in the test-inclusive library graphs
     // above, but must never enter the transitive dependencies of shipped cmds.
@@ -112,16 +122,6 @@ export function checkAdapterBoundaries(root, { targets = platforms, environment 
       if (entry.Module) rejectModule(entry.Module.Path);
     }
     productionResults.push({ target, cgo_enabled: "0", scope: pattern, packages: packages.length, commands: commands.length });
-    if (hasServiceHost) {
-      const hostPackages = jsonObjects(go(["list", "-deps", "-test", "-mod=readonly", "-json", serviceHostScope], { GOOS, GOARCH, CGO_ENABLED: "0" }));
-      for (const entry of hostPackages) {
-        assert.ok(!entry.Error && !entry.DepsErrors?.length && !entry.Incomplete, `unresolved service host package: ${entry.ImportPath}`);
-        assert.ok(typeof entry.ImportPath === "string" && entry.ImportPath.length > 0, "missing service host package identity");
-        const importPath = entry.ImportPath.split(" ")[0];
-        assert.ok(!serviceHostForbidden.some((prefix) => within(importPath, prefix)), `forbidden service host package: ${importPath}`);
-      }
-      serviceHostResults.push({ target, cgo_enabled: "0", scope: serviceHostScope, packages: hostPackages.length });
-    }
   }
   return {
     scope: "isolated_module_graph_and_packages", gowork: "off", modules: modules.length, results,

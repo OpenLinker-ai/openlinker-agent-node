@@ -245,7 +245,13 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 			t.Fatal(err)
 		}
 		startID := strings.Repeat("c", 32)
-		lines := strings.Join(append(sandbox.httpEnvironment(core, backend, dataDir), "OPENLINKER_AGENT_NODE_HELPER="+serviceCanary), "\n") + "\n"
+		var settings []string
+		for _, line := range sandbox.httpEnvironment(core, backend, dataDir) {
+			if !strings.HasPrefix(line, "OPENLINKER_AGENT_NODE_HELPER=") {
+				settings = append(settings, line)
+			}
+		}
+		lines := strings.Join(append(settings, "OPENLINKER_AGENT_NODE_HELPER="+serviceCanary), "\n") + "\n"
 		if err := os.WriteFile(filepath.Join(dir, "service.env"), []byte(lines), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +259,7 @@ func TestServiceHardeningWithCompiledNode(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, stderr, err := runServiceBinary(t, binary, sandbox.childEnv(), 15*time.Second, "service", "run", "--name", "alpha")
-		if err == nil || !strings.Contains(stderr, "OPENLINKER_AGENT_NODE_HELPER") {
+		if err == nil || !strings.Contains(stderr, "invalid OPENLINKER_AGENT_NODE_HELPER") {
 			t.Fatalf("service run with an invalid setting: %v %q", err, stderr)
 		}
 		for _, file := range []string{"status.json", "start-" + startID + ".json"} {

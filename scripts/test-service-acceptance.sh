@@ -11,10 +11,12 @@ if [[ "$(id -u)" == 0 ]]; then
   exit 1
 fi
 : "${OPENLINKER_TEST_NATIVE_CLAUDE_BIN:?Set OPENLINKER_TEST_NATIVE_CLAUDE_BIN to the pinned official Claude executable.}"
-: "${OPENLINKER_TEST_NATIVE_SANDBOX_BIN:?Set OPENLINKER_TEST_NATIVE_SANDBOX_BIN to the pinned sandbox runtime.}"
+: "${RUNNER_TEMP:?Set RUNNER_TEMP to a directory for the installed binary and the acceptance record.}"
+export OPENLINKER_TEST_SERVICE_EVIDENCE_DIR="${OPENLINKER_TEST_SERVICE_EVIDENCE_DIR:-$RUNNER_TEMP/service-acceptance-evidence}"
+mkdir -p "$OPENLINKER_TEST_SERVICE_EVIDENCE_DIR"
+chmod 700 "$OPENLINKER_TEST_SERVICE_EVIDENCE_DIR"
 export GOWORK=off
-service_test_log=$(mktemp)
-trap 'rm -f "$service_test_log"' EXIT
+service_test_log="$OPENLINKER_TEST_SERVICE_EVIDENCE_DIR/go-test.log"
 go test -count=1 -v -timeout 30m -run '^(TestServiceNativeProviderThroughFakeManager|TestServiceAcceptance)$' ./cmd/openlinker-agent-node | tee "$service_test_log"
 for name in TestServiceNativeProviderThroughFakeManager TestServiceAcceptance; do
   grep -q "^--- PASS: $name " "$service_test_log"

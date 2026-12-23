@@ -13,7 +13,12 @@ import (
 	"strings"
 )
 
-const launchdLabelPrefix = "ai.openlinker.agent-node."
+const (
+	launchdLabelPrefix   = "ai.openlinker.agent-node."
+	launchdNoSuchProcess = 3
+	launchdInProgress    = 36
+	launchdNotFound      = 113
+)
 
 type launchdManager struct {
 	home string
@@ -101,6 +106,8 @@ func (manager *launchdManager) Unit(spec UnitSpec) ([]byte, error) {
 	plist.WriteString("\t</array>\n")
 	key("\t", "EnvironmentVariables")
 	plist.WriteString("\t<dict>\n")
+	key("\t\t", "HOME")
+	value("\t\t", spec.HomeDir)
 	key("\t\t", "PATH")
 	value("\t\t", spec.Path)
 	plist.WriteString("\t</dict>\n")
@@ -133,9 +140,24 @@ func (manager *launchdManager) Start(ctx context.Context, name string) error {
 	return nil
 }
 
+func launchdServiceNotFound(result CommandResult) bool {
+	return result.ExitCode == launchdNotFound || strings.Contains(result.Output, "Could not find service")
+}
+
 func (manager *launchdManager) Stop(ctx context.Context, name string) error {
-	_, err := manager.run(ctx, "launchctl", "bootout", manager.target(name))
-	return err
+	result, err := manager.run(ctx, "launchctl", "bootout", manager.target(name))
+	if err != nil {
+		return err
+	}
+	switch result.ExitCode {
+	case 0, launchdNoSuchProcess, launchdInProgress, launchdNotFound:
+		return nil
+	}
+	state, stateErr := manager.State(ctx, name)
+	if stateErr == nil && !state.Active {
+		return nil
+	}
+	return commandFailure(result, "launchctl bootout")
 }
 
 func (manager *launchdManager) Restart(ctx context.Context, name string) error {
@@ -158,8 +180,11 @@ func (manager *launchdManager) State(ctx context.Context, name string) (UnitStat
 	if err != nil {
 		return UnitState{}, err
 	}
-	if result.ExitCode != 0 {
+	if launchdServiceNotFound(result) {
 		return UnitState{Detail: "not loaded"}, nil
+	}
+	if result.ExitCode != 0 {
+		return UnitState{}, commandFailure(result, "launchctl print")
 	}
 	state := UnitState{Active: true, Detail: "loaded"}
 	exitCode, signal := "", ""

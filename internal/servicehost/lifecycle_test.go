@@ -241,3 +241,18 @@ func TestStatusAllWithoutAnyInstance(t *testing.T) {
 	}
 	mustNotExist(t, fixture.ConfigDir)
 }
+
+func TestUninstallKeepsTheUnitWhenTheServiceManagerCannotBeAsked(t *testing.T) {
+	fixture := newTestHost(t)
+	installReady(t, fixture, "alpha")
+	fixture.manager.stateErr = errors.New("launchctl print failed (exit 1): Operation not permitted")
+	_, err := fixture.Uninstall(context.Background(), UninstallOptions{Name: "alpha", PurgeEnv: true})
+	if !errors.Is(err, ErrStopUnconfirmed) || !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("uninstall without a confirmed stop = %v", err)
+	}
+	mustExist(t, fixture.manager.UnitPath("alpha"))
+	mustExist(t, fixture.EnvPath("alpha"))
+	if fixture.manager.count("removed") != 0 {
+		t.Fatal("the unit was removed although the service manager did not confirm the stop")
+	}
+}

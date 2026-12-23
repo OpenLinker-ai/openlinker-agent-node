@@ -1,18 +1,22 @@
 package agentnode
 
-func (node *Node) AdapterExecutable() string {
+import "strings"
+
+func (node *Node) AdapterExecutable() (setting, executable string) {
 	switch adapter := node.Adapter.(type) {
 	case *NativeAdapter:
-		return adapter.Config.Bin
+		setting, executable = "OPENLINKER_AGENT_NODE_"+strings.ToUpper(adapter.Config.Provider)+"_BIN", adapter.Config.Bin
 	case *CodexAdapter:
-		if adapter.MockResponse != "" {
-			return ""
+		if adapter.MockResponse == "" {
+			setting, executable = "OPENLINKER_AGENT_NODE_CODEX_BIN", adapter.CodexBin
 		}
-		return adapter.CodexBin
 	case CommandAdapter:
-		return adapter.Command
+		setting, executable = "OPENLINKER_AGENT_NODE_COMMAND", adapter.Command
 	case *CommandAdapter:
-		return adapter.Command
+		setting, executable = "OPENLINKER_AGENT_NODE_COMMAND", adapter.Command
 	}
-	return ""
+	if executable == "" {
+		return "", ""
+	}
+	return setting, executable
 }

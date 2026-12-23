@@ -22,6 +22,8 @@ type UnitSpec struct {
 	Arguments        []string
 	WorkingDirectory string
 	Path             string
+	HomeDir          string
+	ConfigDir        string
 	StopTimeout      time.Duration
 }
 
@@ -77,14 +79,16 @@ func validateUnitSpec(spec UnitSpec) error {
 	if err := ValidateName(spec.Name); err != nil {
 		return err
 	}
-	values := append([]string{spec.Executable, spec.WorkingDirectory, spec.Path}, spec.Arguments...)
+	values := append([]string{spec.Executable, spec.WorkingDirectory, spec.Path, spec.HomeDir, spec.ConfigDir}, spec.Arguments...)
 	for _, value := range values {
 		if value == "" || containsControlCharacter(value) || strings.ContainsRune(value, '\t') {
 			return errors.New("the service unit cannot hold an empty value or control characters")
 		}
 	}
-	if !filepath.IsAbs(spec.Executable) || !filepath.IsAbs(spec.WorkingDirectory) {
-		return errors.New("the service unit needs absolute executable and working directory paths")
+	for _, path := range []string{spec.Executable, spec.WorkingDirectory, spec.HomeDir, spec.ConfigDir} {
+		if !filepath.IsAbs(path) {
+			return errors.New("the service unit needs absolute executable, working directory, home and configuration paths")
+		}
 	}
 	if spec.StopTimeout < time.Second {
 		return errors.New("the service unit needs a stop timeout of at least one second")

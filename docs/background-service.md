@@ -56,15 +56,25 @@ configuration later, edit `service.env` and run `service restart`.
 
 ## What `install` does
 
-1. It validates the env file with the same checks as `--check-config`. The
-   check uses only the env file plus your home directory; variables exported in
-   the installing shell are not part of the service and are not consulted.
-2. It resolves symbolic links in the data directory path and refuses a
-   directory that another installed service already uses. It also refuses a
-   name that is already installed.
-3. It writes `service.env` (directory `0700`, file `0600`) and the unit, and
-   asks the service manager to start it.
-4. It waits up to 30 seconds for this start, and only this start, to report:
+1. It validates the env file with the same checks as `--check-config`, and
+   prints the same errors. The check sees what the service will see: the env
+   file, the values the unit pins (`HOME`, `PATH` and, on Linux,
+   `XDG_CONFIG_HOME`) and the home directory as the working directory.
+   Variables exported in the installing shell are not part of the service and
+   are not consulted.
+2. It takes the service-management lock. `install`, `restart` and `uninstall`
+   never run at the same time; a second one fails at once with "another
+   service install, restart or uninstall is in progress".
+3. It resolves symbolic links in the data directory path and refuses a
+   directory that another installed service already uses, including a
+   spelling that differs only by letter case. It also refuses a name that is
+   already installed, a service directory that is a symbolic link or is not
+   owned by you, and an installed service whose own data directory setting
+   cannot be read.
+4. It writes `service.env` (directory `0700`, file `0600`), then a
+   pending-install record, then the unit, and asks the service manager to
+   start it.
+5. It waits up to 30 seconds for this start, and only this start, to report:
 
    | What the started Node reports | Result |
    | --- | --- |
@@ -73,10 +83,22 @@ configuration later, edit `service.env` and run `service restart`.
    | It holds the lock but has not reached the platform within the limit | Success with a notice: "has not connected to the platform yet". The Node keeps retrying; check `service status`. |
    | Neither exited nor took the lock within the limit | Failure, rolled back as above. |
 
-   When a rollback cannot confirm that the service stopped, the unit file is
-   left in place and the error says so; run `service uninstall` once the service
-   manager responds.
-5. A failed install keeps `service.env`, like a default `uninstall`.
+   Success in either row also needs the service manager to report the job as
+   active with the same process id as the Node that reported, and that process
+   to be alive; an answer that does not settle this is asked again until the
+   limit. A stopped service means the service manager positively says so:
+   a failed or unreadable answer is never taken as "stopped". When a rollback
+   cannot confirm that the service stopped, the unit file and the
+   pending-install record are left in place and the error says so; run
+   `service uninstall` once the service manager responds.
+6. A failed install keeps `service.env`, like a default `uninstall`.
+
+If `install` itself is killed before it finishes, the pending-install record
+stays. While it exists the service refuses to serve unless it is the process
+that this install started, so a later restart by the service manager exits
+cleanly instead of running an unconfirmed service; `status` shows
+"installation incomplete", and `install` and `restart` for that name refuse.
+Run `service uninstall --name <name>` and install again.
 
 "Holds the lock" means the SDK's own single-process lock on the data directory.
 `service run` opens the SDK store before anything else and hands that same store
@@ -85,11 +107,13 @@ install fail even when the platform is slow or unreachable. Opening the store
 advances the Worker's session epoch by one, also when the start then fails to
 reach the platform; the Worker identity and any unacknowledged records stay.
 
-The install-time handshake uses two short-lived files in the service directory:
-`start-request` (an identifier for this one start, consumed by the first
-`service run`) and `start-<identifier>.json` (its progress). Markers of an older
-or later start carry another identifier and are ignored. `install` removes both
-when it finishes.
+The install-time handshake uses short-lived files in the service directory:
+`install.pending` (the record above), `start-request` (an identifier for this
+one start, claimed by exactly one `service run` through an atomic rename) and
+`start-<identifier>.json` (its progress, with the process id and a per-process
+identity). Markers of an older or later start carry another identifier and are
+ignored, and a reporter that changes during confirmation fails the install.
+`install` removes all of them when it finishes.
 
 ## What the service runs
 
@@ -97,15 +121,24 @@ The unit runs `<this binary> service run --name <name>`, which reads
 `service.env`, applies it to its environment and then starts exactly like the
 Node without arguments.
 
-- Variables in `service.env` win. `OPENLINKER_*` variables that the service
-  manager happens to pass but `service.env` does not set are dropped, so the
-  running configuration is the one `install` validated.
-- The working directory is your home directory. Set `OPENLINKER_AGENT_NODE_CWD`
-  or the provider workspace explicitly instead of relying on it.
+- The service environment is deterministic. From what the service manager
+  passes, `service run` keeps only `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`,
+  `TMPDIR`, `LANG`, `LC_*` and `TZ`, plus `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`
+  and `DBUS_SESSION_BUS_ADDRESS` on Linux. Everything else is dropped,
+  including provider credentials, provider configuration directories, proxy
+  and certificate variables and `OPENLINKER_*`. Then `service.env` is applied
+  on top. Anything the service needs, for example `ANTHROPIC_API_KEY`,
+  `CODEX_HOME`, `HTTPS_PROXY` or a longer `PATH`, must be in `service.env`.
+- The unit pins `HOME` and, on Linux, `XDG_CONFIG_HOME` to the values resolved
+  when you ran `install`, so the service always reads the `service.env` that
+  `install` wrote.
+- The working directory is your home directory, also during install-time
+  validation. Set `OPENLINKER_AGENT_NODE_CWD` or the provider workspace
+  explicitly instead of relying on it.
 - The unit's `PATH` is `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, not your
   shell's. `install` warns when the provider or command executable is not an
-  absolute path and is not on the service `PATH`. Use an absolute path or set
-  `PATH` in the env file.
+  absolute path and is not on the service `PATH`. The warning names the
+  setting, not its value. Use an absolute path or set `PATH` in the env file.
 - The service starts when you log in and is restarted after a crash or a
   non-zero exit. A clean stop (`SIGTERM`, exit 0) is not restarted.
 - The service manager waits 25 seconds for a clean stop, longer than the Node's
@@ -123,14 +156,20 @@ Node without arguments.
 | Logs | `~/Library/Logs/openlinker-agent-node/<name>.log` | `journalctl --user -u openlinker-agent-node-<name>.service` |
 
 The service directory holds `service.env` and `status.json` (the last state the
-running Node reported). `service.env` can contain the long-lived Agent Token and
-model API keys: keep it private and treat backups of it as secrets.
+running Node reported). `status.json` and the install markers hold a phase, a
+process id and one of a fixed set of reason codes, never error text or
+configuration values; the detail is in the service log. `service.env` can
+contain the long-lived Agent Token and model API keys: keep it private and
+treat backups of it as secrets. The directory that holds the service
+directories also holds `.lock`, the service-management lock.
 
 ### macOS
 
 The LaunchAgent lives in your GUI login session (`gui/<uid>`). It starts at
 login, not at boot, and `install` over SSH without a logged-in desktop session
-fails in the service manager. The log file is not rotated.
+fails in the service manager. The log file is not rotated. `install` requires it
+to be a regular file that you own and sets it to mode `0600`, also when it
+already existed.
 
 ### Linux
 
@@ -157,15 +196,18 @@ service claude-review
 note: Instances that share one provider login directory run one Run at a time by default (host-auth serial admission).
 ```
 
-`--json` prints the same fields (`installed`, `active`, `state`, `pid`,
-`connected`, `phase`, `last_exit`, `last_exit_reason`, `log_location`,
-`unit_path`, `env_path`, `note`). Without `--name` it lists every instance.
+`--json` prints the same fields (`installed`, `install_incomplete`, `active`,
+`state`, `pid`, `connected`, `phase`, `last_exit`, `last_exit_reason`,
+`log_location`, `unit_path`, `env_path`, `note`). Without `--name` it lists
+every instance.
 
 `connected` means the process that the service manager is running now reported
 that its Runtime session became ready. It is reported once per start; a later
 network interruption that the SDK is recovering from does not change it. `last
-exit` is what the service manager recorded and, when the Node could say why, the
-reason it wrote before exiting.
+exit` is what the service manager recorded and, when the Node could say why, one
+of a fixed set of reasons (for example "the data directory is in use by another
+process" or "the configuration in service.env is invalid"). The exact error is
+in the service log.
 
 ## Instances that share a login directory
 
@@ -183,7 +225,9 @@ stream is exactly what it was before this variable existed.
 ## `uninstall`
 
 `uninstall` stops the service, waits until the service manager confirms it, and
-removes the unit. It keeps `service.env` and never touches the data directory.
+removes the unit and any pending-install record. If the service manager does
+not confirm the stop, the unit is left in place and the command fails. It keeps
+`service.env` and never touches the data directory.
 `--purge-env` also removes `service.env` and the service directory. The macOS
 log file is left in place.
 
@@ -194,9 +238,13 @@ only on disposable CI runners and refuses to start unless `CI=true` and
 `OPENLINKER_TEST_SERVICE_ACCEPTANCE=install-real-user-service` are both set. It
 runs in the macOS and Ubuntu jobs that already run
 `scripts/test-native-session-isolation.sh`, with the pinned official Claude
-client, the pinned sandbox runtime and a loopback model fixture; no account or
-real credential is used. It checks, first against a fake service manager and
-then against the real one:
+client and a loopback model fixture; no account or real credential is used.
+Instance names are random, only instances the run created are removed, and a
+record of the run (versions, the names of the configured settings without their
+values, observed events, the service manager's own answers and the final
+states) is written to `OPENLINKER_TEST_SERVICE_EVIDENCE_DIR` and uploaded as the
+`service-acceptance-<os>` artifact. It checks, first against a fake service
+manager and then against the real one:
 
 - install, and one Run through the real provider client from the service
   environment;
@@ -205,9 +253,11 @@ then against the real one:
   instance that opted in emits the wait status event;
 - a second instance on the same data directory is refused;
 - an install against a data directory held by a foreground process fails and is
-  rolled back;
+  rolled back: the service manager itself no longer knows the job, no process
+  is left, and after the foreground lock is released no delayed restart takes
+  the directory;
 - uninstall keeps `service.env` and the data directory, `--purge-env` removes
-  only `service.env`.
+  only `service.env`; the service manager no longer knows the job afterwards.
 
 The same scenario without a provider client is available for any other
 disposable machine or container: with the same two variables set,

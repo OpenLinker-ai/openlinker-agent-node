@@ -4,6 +4,7 @@ package servicehost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -88,7 +89,9 @@ func (manager *systemdManager) Unit(spec UnitSpec) ([]byte, error) {
 		"Type=simple",
 		"ExecStart=" + strings.Join(command, " "),
 		"WorkingDirectory=" + strings.ReplaceAll(spec.WorkingDirectory, "%", "%%"),
+		`Environment="HOME=` + systemdEscape(spec.HomeDir, false) + `"`,
 		`Environment="PATH=` + systemdEscape(spec.Path, false) + `"`,
+		`Environment="XDG_CONFIG_HOME=` + systemdEscape(spec.ConfigDir, false) + `"`,
 		"Restart=on-failure",
 		"RestartSec=5",
 		"TimeoutStopSec=" + strconv.Itoa(int(spec.StopTimeout.Seconds())),
@@ -120,9 +123,31 @@ func (manager *systemdManager) Start(ctx context.Context, name string) error {
 	return err
 }
 
+func systemdUnitUnknown(result CommandResult) bool {
+	for _, phrase := range []string{"not loaded", "not found", "does not exist"} {
+		if strings.Contains(result.Output, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func (manager *systemdManager) Stop(ctx context.Context, name string) error {
-	_, err := manager.systemctl(ctx, false, "disable", "--now", manager.unit(name))
-	return err
+	disabled, err := manager.systemctl(ctx, false, "disable", "--now", manager.unit(name))
+	if err != nil {
+		return err
+	}
+	if disabled.ExitCode == 0 {
+		return nil
+	}
+	stopped, err := manager.systemctl(ctx, false, "stop", manager.unit(name))
+	if err != nil {
+		return err
+	}
+	if stopped.ExitCode == 0 || systemdUnitUnknown(stopped) {
+		return nil
+	}
+	return fmt.Errorf("%v; %v", commandFailure(disabled, "systemctl --user disable --now"), commandFailure(stopped, "systemctl --user stop"))
 }
 
 func (manager *systemdManager) Restart(ctx context.Context, name string) error {
@@ -149,10 +174,10 @@ func (manager *systemdManager) State(ctx context.Context, name string) (UnitStat
 			properties[key] = value
 		}
 	}
-	if properties["LoadState"] == "not-found" {
-		return UnitState{Detail: "not loaded"}, nil
+	load, active, sub := properties["LoadState"], properties["ActiveState"], properties["SubState"]
+	if load == "" {
+		return UnitState{}, errors.New("systemctl --user show did not report a load state")
 	}
-	active, sub := properties["ActiveState"], properties["SubState"]
 	state := UnitState{Detail: active}
 	switch active {
 	case "active":
@@ -160,13 +185,20 @@ func (manager *systemdManager) State(ctx context.Context, name string) (UnitStat
 		if sub != "" {
 			state.Detail = sub
 		}
-	case "activating", "deactivating", "reloading":
+	case "activating", "deactivating", "reloading", "maintenance", "refreshing":
 		state.Active = true
-		fallthrough
-	default:
 		if sub != "" && sub != active {
 			state.Detail = active + " (" + sub + ")"
 		}
+	case "inactive", "failed":
+		if sub != "" && sub != active {
+			state.Detail = active + " (" + sub + ")"
+		}
+	default:
+		return UnitState{}, fmt.Errorf("systemctl --user show reported an unknown active state %q", active)
+	}
+	if load == "not-found" && !state.Active {
+		return UnitState{Detail: "not loaded"}, nil
 	}
 	if pid, err := strconv.Atoi(properties["MainPID"]); err == nil && pid > 0 {
 		state.PID = pid

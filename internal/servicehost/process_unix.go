@@ -7,6 +7,8 @@ import (
 	"syscall"
 )
 
+const openNoFollow = syscall.O_NOFOLLOW
+
 func ProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false

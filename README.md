@@ -231,8 +231,11 @@ or a foreground Node is using is refused.
 `uninstall` keeps `service.env` and never touches the data directory;
 `--purge-env` also removes `service.env`. Installing a service does not change
 the Node's identity, credentials, enrolled features or persistent paths, and it
-does not upgrade the binary. The background `PATH` is not your shell's: use an
-absolute provider path or set `PATH` in the env file. On Linux, enable
+does not upgrade the binary. The service gets a small fixed base environment
+plus `service.env` and nothing else from your shell or the service manager, so
+provider keys, configuration directories and proxies must be in the env file.
+The background `PATH` is not your shell's: use an absolute provider path or set
+`PATH` in the env file. On Linux, enable
 lingering (`loginctl enable-linger "$USER"`) to keep the service running after
 logout. Windows is not supported.
 

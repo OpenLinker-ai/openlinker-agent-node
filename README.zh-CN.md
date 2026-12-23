@@ -163,6 +163,8 @@ Node 使用时会被拒绝。
 
 `uninstall` 保留 `service.env`，任何情况下都不碰数据目录；加 `--purge-env` 才删除
 `service.env`。装成服务不改变 Node 的身份、凭据、登记的特性和持久路径，也不会升级程序。
+服务只得到一小组固定的基础环境变量加上 `service.env`，终端和服务管理器里的其他变量都不会带进去，
+所以 Provider 的 key、配置目录和代理都要写进环境文件。
 后台环境的 `PATH` 与终端不同：Provider 请写绝对路径，或者在环境文件里设置 `PATH`。
 Linux 上要在退出登录后继续运行，需要开启 linger（`loginctl enable-linger "$USER"`）。
 Windows 不支持。

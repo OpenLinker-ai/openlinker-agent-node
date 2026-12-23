@@ -18,10 +18,20 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
   succeeds; the Node holds the lock but has not reached the platform succeeds with a
   notice. `service run` opens the SDK store before the Worker contacts the platform
   and hands the same store to the Worker, so a data directory held by a foreground
-  Node fails the install even when the platform does not answer. `uninstall` keeps
-  `service.env` and never touches the data directory; `--purge-env` removes
-  `service.env`. New persistent files: `service.env` and `status.json` under the user
-  configuration directory, the unit file, and on macOS a log file under
+  Node fails the install even when the platform does not answer. Success also needs
+  the service manager to report an active job with the reporting process id; a
+  stopped service must be positively confirmed by the service manager. `install`,
+  `restart` and `uninstall` hold one service-management lock. A pending-install
+  record makes a service whose install never finished refuse to serve until
+  `service uninstall` clears it. The service environment is a fixed base set
+  (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`, `LANG`, `LC_*`, `TZ`, and on
+  Linux `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) plus
+  `service.env`; nothing else is inherited, and the unit pins `HOME` and the
+  configuration root. Markers and `status.json` hold fixed reason codes, never error
+  text. `uninstall` keeps `service.env` and never touches the data directory;
+  `--purge-env` removes `service.env`. New persistent files: `service.env`,
+  `status.json` and the `.lock` file under the user configuration directory, the unit
+  file, and on macOS a log file (mode `0600`) under
   `~/Library/Logs/openlinker-agent-node/`. Identity, credential values, enrolled
   features, the data directory, spool and session directories are unchanged, nothing
   is migrated and there is no automatic upgrade. Starting the Node without arguments
