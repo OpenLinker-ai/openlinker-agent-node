@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +30,22 @@ import (
 const (
 	serviceAcceptanceVariable = "OPENLINKER_TEST_SERVICE_ACCEPTANCE"
 	serviceAcceptanceOptIn    = "install-real-user-service"
+	serviceEvidenceVariable   = "OPENLINKER_TEST_SERVICE_EVIDENCE_DIR"
 )
+
+type managerJob struct {
+	Registered bool   `json:"registered"`
+	PID        int    `json:"pid"`
+	Answer     string `json:"answer"`
+}
 
 type acceptanceDriver interface {
 	service(args ...string) (stdout, stderr string, err error)
 	logs(name string) string
+	job(name, unitPath string) managerJob
+	processes(name string) []int
+	restartWindow() time.Duration
+	describe() map[string]string
 }
 
 type sandboxDriver struct{ sandbox *serviceSandbox }
@@ -40,6 +55,27 @@ func (driver sandboxDriver) service(args ...string) (string, string, error) {
 }
 
 func (driver sandboxDriver) logs(name string) string { return driver.sandbox.logs(name) }
+
+func (driver sandboxDriver) job(name, _ string) managerJob {
+	state, err := driver.sandbox.manager.State(context.Background(), name)
+	if err != nil {
+		return managerJob{Registered: true, Answer: err.Error()}
+	}
+	return managerJob{Registered: state.Active, PID: state.PID, Answer: state.Detail}
+}
+
+func (driver sandboxDriver) processes(name string) []int {
+	if pid := driver.sandbox.manager.pid(name); pid != 0 {
+		return []int{pid}
+	}
+	return nil
+}
+
+func (driver sandboxDriver) restartWindow() time.Duration { return time.Second }
+
+func (driver sandboxDriver) describe() map[string]string {
+	return map[string]string{"service_manager": "in-process fake that runs the compiled service run"}
+}
 
 type installedDriver struct {
 	t      *testing.T
@@ -76,6 +112,201 @@ func (driver installedDriver) logs(name string) string {
 		return string(raw)
 	}
 	return status.LogLocation
+}
+
+func commandAnswer(name string, args ...string) (string, int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	code := 0
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		code = exit.ExitCode()
+	} else if err != nil {
+		code = -2
+	}
+	return strings.TrimSpace(string(raw)), code
+}
+
+func (driver installedDriver) job(_ string, unitPath string) managerJob {
+	base := filepath.Base(unitPath)
+	if runtime.GOOS == "darwin" {
+		target := "gui/" + strconv.Itoa(os.Getuid()) + "/" + strings.TrimSuffix(base, ".plist")
+		answer, code := commandAnswer("launchctl", "print", target)
+		job := managerJob{Registered: code == 0, Answer: fmt.Sprintf("launchctl print exit %d: %s", code, firstLines(answer, 12))}
+		if code != 0 && code != 113 {
+			job.Registered = true
+		}
+		for _, line := range strings.Split(answer, "\n") {
+			if value, found := strings.CutPrefix(strings.TrimSpace(line), "pid = "); found {
+				job.PID, _ = strconv.Atoi(value)
+			}
+		}
+		return job
+	}
+	answer, code := commandAnswer("systemctl", "--user", "show", base, "--property=LoadState,ActiveState,SubState,MainPID,UnitFileState")
+	job := managerJob{Registered: true, Answer: fmt.Sprintf("systemctl show exit %d: %s", code, answer)}
+	properties := map[string]string{}
+	for _, line := range strings.Split(answer, "\n") {
+		if key, value, found := strings.Cut(strings.TrimSpace(line), "="); found {
+			properties[key] = value
+		}
+	}
+	job.PID, _ = strconv.Atoi(properties["MainPID"])
+	inactive := properties["ActiveState"] == "inactive" || properties["ActiveState"] == "failed"
+	if code == 0 && properties["LoadState"] == "not-found" && inactive && job.PID == 0 {
+		job.Registered = false
+	}
+	return job
+}
+
+func (driver installedDriver) processes(name string) []int {
+	answer, code := commandAnswer("pgrep", "-f", "service run --name "+name+"$")
+	if code != 0 {
+		return nil
+	}
+	var pids []int
+	for _, field := range strings.Fields(answer) {
+		if pid, err := strconv.Atoi(field); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func (driver installedDriver) restartWindow() time.Duration { return 15 * time.Second }
+
+func (driver installedDriver) describe() map[string]string {
+	details := map[string]string{}
+	if runtime.GOOS == "darwin" {
+		details["service_manager"] = "launchd"
+		details["os_version"], _ = commandAnswer("sw_vers", "-productVersion")
+	} else {
+		details["service_manager"] = "systemd"
+		version, _ := commandAnswer("systemctl", "--version")
+		details["service_manager_version"] = firstLines(version, 1)
+	}
+	details["kernel"], _ = commandAnswer("uname", "-sr")
+	details["node_version"], _ = commandAnswer(driver.binary, "--version")
+	return details
+}
+
+func firstLines(text string, count int) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) > count {
+		lines = lines[:count]
+	}
+	return strings.Join(lines, "\n")
+}
+
+type acceptanceEvidence struct {
+	mu          sync.Mutex
+	Test        string                    `json:"test"`
+	Outcome     string                    `json:"outcome"`
+	GoVersion   string                    `json:"go_version"`
+	Platform    string                    `json:"platform"`
+	Environment map[string]string         `json:"environment"`
+	Settings    map[string][]string       `json:"configured_setting_names"`
+	Steps       []string                  `json:"steps"`
+	States      map[string]map[string]any `json:"states"`
+	Jobs        map[string]managerJob     `json:"manager_answers"`
+	Events      map[string][]string       `json:"observed_events"`
+	replace     []string
+}
+
+func newAcceptanceEvidence(t *testing.T, driver acceptanceDriver, root string) *acceptanceEvidence {
+	evidence := &acceptanceEvidence{
+		Test: t.Name(), Outcome: "incomplete", GoVersion: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH,
+		Environment: driver.describe(), Settings: map[string][]string{}, States: map[string]map[string]any{},
+		Jobs: map[string]managerJob{}, Events: map[string][]string{},
+		replace: []string{root, "<work>"},
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		evidence.replace = append(evidence.replace, home, "<home>")
+	}
+	if temp := os.Getenv("RUNNER_TEMP"); temp != "" {
+		evidence.replace = append(evidence.replace, temp, "<runner-temp>")
+	}
+	return evidence
+}
+
+func (evidence *acceptanceEvidence) sanitize(text string) string {
+	return strings.NewReplacer(evidence.replace...).Replace(text)
+}
+
+func (evidence *acceptanceEvidence) step(format string, args ...any) {
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Steps = append(evidence.Steps, evidence.sanitize(fmt.Sprintf(format, args...)))
+}
+
+func (evidence *acceptanceEvidence) state(label string, status serviceStatusJSON) {
+	raw, _ := json.Marshal(status)
+	var fields map[string]any
+	_ = json.Unmarshal([]byte(evidence.sanitize(string(raw))), &fields)
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.States[label] = fields
+}
+
+func (evidence *acceptanceEvidence) job(label string, job managerJob) {
+	job.Answer = evidence.sanitize(job.Answer)
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Jobs[label] = job
+}
+
+func (evidence *acceptanceEvidence) settings(name string, lines []string) {
+	names := make([]string, 0, len(lines))
+	for _, line := range lines {
+		key, _, _ := strings.Cut(line, "=")
+		names = append(names, key)
+	}
+	sort.Strings(names)
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Settings[name] = names
+}
+
+func (evidence *acceptanceEvidence) events(name string, events []serviceTestEvent) {
+	observed := make([]string, 0, len(events))
+	for _, event := range events {
+		entry := event.EventType
+		if event.EventType == "run.status.changed" {
+			entry += " " + evidence.sanitize(event.Payload)
+		}
+		observed = append(observed, entry)
+	}
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	evidence.Events[name] = observed
+}
+
+func (evidence *acceptanceEvidence) write(t *testing.T) {
+	dir := os.Getenv(serviceEvidenceVariable)
+	if dir == "" {
+		return
+	}
+	evidence.mu.Lock()
+	defer evidence.mu.Unlock()
+	if !t.Failed() && evidence.Outcome == "completed" {
+		evidence.Outcome = "passed"
+	} else {
+		evidence.Outcome = "failed"
+	}
+	raw, err := json.MarshalIndent(evidence, "", "  ")
+	if err != nil {
+		t.Errorf("encode the acceptance record: %v", err)
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Errorf("create the acceptance record directory: %v", err)
+		return
+	}
+	name := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name()) + "-" + runtime.GOOS + ".json"
+	if err := os.WriteFile(filepath.Join(dir, name), append(raw, '\n'), 0o600); err != nil {
+		t.Errorf("write the acceptance record: %v", err)
+	}
 }
 
 type modelFixture struct {
@@ -158,9 +389,8 @@ func nativeRun(index int, session string) serviceTestRun {
 }
 
 type acceptanceInputs struct {
-	claude  string
-	sandbox string
-	path    string
+	claude string
+	path   string
 }
 
 func (inputs acceptanceInputs) native() bool {
@@ -180,7 +410,6 @@ func (inputs acceptanceInputs) adapterLines(model *modelFixture, loginHome, sess
 		"OPENLINKER_AGENT_NODE_CLAUDE_BIN=" + inputs.claude,
 		"OPENLINKER_AGENT_NODE_CLAUDE_MODEL=claude-sonnet-4-6",
 		"OPENLINKER_AGENT_NODE_SESSION_ROOT=" + sessionRoot,
-		"OPENLINKER_AGENT_NODE_SESSION_SANDBOX_BIN=" + inputs.sandbox,
 		"OPENLINKER_AGENT_NODE_TIMEOUT_MS=120000",
 		"HOME=" + loginHome,
 		"PATH=" + inputs.path,
@@ -203,18 +432,19 @@ func requireAcceptanceInputs(t *testing.T) acceptanceInputs {
 	if os.Geteuid() == 0 {
 		t.Skip("service acceptance must run as a non-root user")
 	}
-	inputs := acceptanceInputs{
-		claude:  os.Getenv("OPENLINKER_TEST_NATIVE_CLAUDE_BIN"),
-		sandbox: os.Getenv("OPENLINKER_TEST_NATIVE_SANDBOX_BIN"),
+	inputs := acceptanceInputs{claude: os.Getenv("OPENLINKER_TEST_NATIVE_CLAUDE_BIN")}
+	if inputs.claude == "" {
+		t.Skip("set OPENLINKER_TEST_NATIVE_CLAUDE_BIN to the pinned official client")
 	}
-	if inputs.claude == "" || inputs.sandbox == "" {
-		t.Skip("set OPENLINKER_TEST_NATIVE_CLAUDE_BIN and OPENLINKER_TEST_NATIVE_SANDBOX_BIN to the pinned official client and sandbox runtime")
+	tools := []string{"rg"}
+	if runtime.GOOS == "linux" {
+		tools = append(tools, "bwrap", "socat")
 	}
 	directories := []string{}
-	for _, tool := range []string{"node", "rg"} {
+	for _, tool := range tools {
 		resolved, err := exec.LookPath(tool)
 		if err != nil {
-			t.Fatalf("%s is required on PATH for the sandbox runtime: %v", tool, err)
+			t.Fatalf("%s is required on PATH for the client sandbox: %v", tool, err)
 		}
 		directories = append(directories, filepath.Dir(resolved))
 	}
@@ -229,6 +459,15 @@ type acceptanceInstance struct {
 	envFile string
 }
 
+func randomSuffix(t *testing.T) string {
+	t.Helper()
+	raw := make([]byte, 4)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(raw)
+}
+
 func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptanceInputs, prefix string) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -238,16 +477,23 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 	if err := os.MkdirAll(filepath.Join(loginHome, ".claude"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	evidence := newAcceptanceEvidence(t, driver, root)
 	model := newModelFixture(t)
 	model.plainJSON = !inputs.native()
-	names := []string{prefix + "-a", prefix + "-b", prefix + "-c", prefix + "-d"}
+	run := prefix + "-" + randomSuffix(t)
+	var created []string
+	instances := map[string]acceptanceInstance{}
 	t.Cleanup(func() {
-		for _, name := range names {
+		for name, target := range instances {
+			evidence.events(name, target.core.snapshot().events)
+		}
+		for _, name := range created {
 			_, _, _ = driver.service("uninstall", "--name", name, "--purge-env")
 		}
+		evidence.write(t)
 	})
-	instance := func(index int, waitEvent bool) acceptanceInstance {
-		name := names[index]
+	instance := func(label string, waitEvent bool) acceptanceInstance {
+		name := run + "-" + label
 		core := newServiceTestCore(t)
 		dataDir := filepath.Join(root, "runtime", name)
 		lines := []string{
@@ -265,7 +511,10 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		if err := os.WriteFile(envFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return acceptanceInstance{name: name, core: core, dataDir: dataDir, envFile: envFile}
+		evidence.settings(label, lines)
+		target := acceptanceInstance{name: name, core: core, dataDir: dataDir, envFile: envFile}
+		instances[label] = target
+		return target
 	}
 	status := func(name string) serviceStatusJSON {
 		t.Helper()
@@ -279,20 +528,17 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		}
 		return parsed
 	}
-	unitPath := func(name string) string {
-		stdout, _, _ := driver.service("status", "--name", name, "--json")
-		var parsed struct {
-			UnitPath string `json:"unit_path"`
-		}
-		_ = json.Unmarshal([]byte(stdout), &parsed)
-		return parsed.UnitPath
+	attempt := func(target acceptanceInstance) (string, string, error) {
+		created = append(created, target.name)
+		return driver.service("install", "--name", target.name, "--env-file", target.envFile)
 	}
 	install := func(target acceptanceInstance) {
 		t.Helper()
-		stdout, stderr, err := driver.service("install", "--name", target.name, "--env-file", target.envFile)
+		stdout, stderr, err := attempt(target)
 		if err != nil || !strings.Contains(stdout, "connected to the platform") || strings.Contains(stdout, "not connected") {
 			t.Fatalf("install %s: %v\nstdout: %s\nstderr: %s\nlogs: %s", target.name, err, stdout, stderr, driver.logs(target.name))
 		}
+		evidence.step("installed %s and it connected", target.name)
 	}
 	waitResult := func(target acceptanceInstance, count int) {
 		t.Helper()
@@ -304,9 +550,24 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		if result.Status != "success" || !strings.Contains(string(encoded), "service fixture complete") {
 			t.Fatalf("%s Run result = %s %s\nlogs: %s", target.name, result.Status, encoded, driver.logs(target.name))
 		}
+		evidence.step("%s completed Run %d through its provider", target.name, count)
+	}
+	assertGone := func(label string, target acceptanceInstance, unitPath string) {
+		t.Helper()
+		job := driver.job(target.name, unitPath)
+		evidence.job(label, job)
+		if job.Registered || job.PID != 0 {
+			t.Fatalf("%s: the service manager still knows %s: %#v", label, target.name, job)
+		}
+		if pids := driver.processes(target.name); len(pids) != 0 {
+			t.Fatalf("%s: processes of %s still exist: %v", label, target.name, pids)
+		}
+		if _, err := os.Stat(unitPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: the unit of %s still exists: %v", label, target.name, err)
+		}
 	}
 
-	first := instance(0, false)
+	first := instance("a", false)
 	install(first)
 	first.core.enqueue(nativeRun(1, "session-a"))
 	waitResult(first, 1)
@@ -314,8 +575,14 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		t.Fatal("the service never reached the model fixture through the provider client")
 	}
 	running := status(first.name)
+	evidence.state("a after install", running)
 	if !running.Installed || !running.Active || !running.Connected || running.PID == 0 || running.LogLocation == "" || !strings.Contains(running.Note, "one Run at a time") {
 		t.Fatalf("status = %#v", running)
+	}
+	registered := driver.job(first.name, running.UnitPath)
+	evidence.job("a while running", registered)
+	if !registered.Registered || registered.PID != running.PID {
+		t.Fatalf("the service manager does not run the process that status reports: %#v, status pid %d", registered, running.PID)
 	}
 	worker := first.core.snapshot().hellos[0].WorkerID
 
@@ -326,21 +593,24 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		current := status(first.name)
 		return current.Connected && current.PID != 0 && current.PID != running.PID
 	})
+	evidence.state("a after kill and recovery", status(first.name))
 	hellos := first.core.snapshot().hellos
 	if recovered := hellos[len(hellos)-1]; recovered.WorkerID != worker {
 		t.Fatalf("the recovered service lost its Worker identity: %s -> %s", worker, recovered.WorkerID)
 	}
+	evidence.step("%s recovered after its process was killed, with the same Worker identity", first.name)
 
-	second := instance(1, true)
+	second := instance("b", true)
 	install(second)
 	if inputs.native() {
 		assertSharedLoginRunsSerially(t, driver, model, first, second, loginHome, root, waitResult)
+		evidence.step("two instances that share a login directory ran one Run at a time")
 	} else {
 		second.core.enqueue(nativeRun(3, "session-b"))
 		waitResult(second, 1)
 	}
 
-	conflict := instance(2, false)
+	conflict := instance("c", false)
 	raw, err := os.ReadFile(conflict.envFile)
 	if err != nil {
 		t.Fatal(err)
@@ -349,54 +619,59 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 	if err := os.WriteFile(conflict.envFile, []byte(conflicting), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, stderr, err := driver.service("install", "--name", conflict.name, "--env-file", conflict.envFile); err == nil || !strings.Contains(stderr+err.Error(), first.name) {
+	if _, stderr, err := attempt(conflict); err == nil || !strings.Contains(stderr+err.Error(), first.name) {
 		t.Fatalf("a second instance on the same data directory was installed: %v %s", err, stderr)
 	}
+	evidence.step("a second instance on the data directory of %s was refused", first.name)
 
-	held := instance(3, false)
+	held := instance("d", false)
 	holder, err := openlinker.OpenFileRuntimeStore(held.dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	heldIdentity := holder.Identity()
-	_, stderr, err := driver.service("install", "--name", held.name, "--env-file", held.envFile)
+	_, stderr, err := attempt(held)
 	if err == nil || !strings.Contains(stderr+err.Error(), "in use") {
 		_ = holder.Close()
 		t.Fatalf("install against a held data directory: %v %s", err, stderr)
 	}
 	rolledBack := status(held.name)
-	if rolledBack.Installed || rolledBack.Active || rolledBack.EnvPath == "" {
+	evidence.state("d after rollback", rolledBack)
+	if rolledBack.Installed || rolledBack.Active || rolledBack.Incomplete || rolledBack.EnvPath == "" {
 		_ = holder.Close()
 		t.Fatalf("status after the rollback = %#v", rolledBack)
 	}
-	if _, err := os.Stat(unitPath(held.name)); !errors.Is(err, os.ErrNotExist) {
-		_ = holder.Close()
-		t.Fatalf("the unit survived the rollback: %v", err)
-	}
-	if info, err := os.Stat(rolledBack.EnvPath); err != nil || info.Mode().Perm() != 0o600 {
-		_ = holder.Close()
-		t.Fatalf("service.env after the rollback: %v", err)
-	}
+	func() {
+		defer holder.Close()
+		assertGone("d after rollback", held, rolledBack.UnitPath)
+		if info, err := os.Stat(rolledBack.EnvPath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("service.env after the rollback: %v", err)
+		}
+	}()
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if identity, _ := reopenStore(t, held.dataDir); identity.WorkerID != heldIdentity.WorkerID {
-		t.Fatal("the rolled back install changed the held data directory")
+	time.Sleep(driver.restartWindow())
+	assertGone("d after the lock was released", held, rolledBack.UnitPath)
+	if identity, spool := reopenStore(t, held.dataDir); identity.WorkerID != heldIdentity.WorkerID || !spool.Empty {
+		t.Fatalf("the rolled back install changed or retook the held data directory: %#v %#v", identity, spool)
 	}
+	evidence.step("an install against a held data directory failed, was rolled back, and no delayed restart took the directory")
 
-	for _, target := range []acceptanceInstance{first, second} {
+	unitPaths := map[string]string{}
+	for label, target := range map[string]acceptanceInstance{"a": first, "b": second} {
 		before := status(target.name)
-		unit := unitPath(target.name)
+		unitPaths[label] = before.UnitPath
 		if _, _, err := driver.service("uninstall", "--name", target.name); err != nil {
 			t.Fatalf("uninstall %s: %v", target.name, err)
 		}
-		if _, err := os.Stat(unit); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("the unit of %s survived uninstall: %v", target.name, err)
-		}
+		assertGone(label+" after uninstall", target, before.UnitPath)
 		if info, err := os.Stat(before.EnvPath); err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("service.env of %s was not retained: %v", target.name, err)
 		}
-		if after := status(target.name); after.Installed || after.Active {
+		after := status(target.name)
+		evidence.state(label+" after uninstall", after)
+		if after.Installed || after.Active {
 			t.Fatalf("status of %s after uninstall = %#v", target.name, after)
 		}
 		workerID := target.core.snapshot().hellos[0].WorkerID
@@ -412,7 +687,19 @@ func runServiceAcceptance(t *testing.T, driver acceptanceDriver, inputs acceptan
 		if identity, _ := reopenStore(t, target.dataDir); identity.WorkerID != workerID {
 			t.Fatalf("--purge-env changed the data directory of %s", target.name)
 		}
+		evidence.step("uninstalled %s: unit and job gone, service.env and data directory kept until --purge-env", target.name)
 	}
+	time.Sleep(driver.restartWindow())
+	for label, target := range map[string]acceptanceInstance{"a": first, "b": second} {
+		if pids := driver.processes(target.name); len(pids) != 0 {
+			t.Fatalf("%s came back after it was uninstalled: %v", target.name, pids)
+		}
+		reopenStore(t, target.dataDir)
+		assertGone(label+" after the restart window", target, unitPaths[label])
+	}
+	evidence.mu.Lock()
+	evidence.Outcome = "completed"
+	evidence.mu.Unlock()
 }
 
 func assertSharedLoginRunsSerially(t *testing.T, driver acceptanceDriver, model *modelFixture, first, second acceptanceInstance, loginHome, root string, waitResult func(acceptanceInstance, int)) {
@@ -495,11 +782,16 @@ func requireRealServiceOptIn(t *testing.T) {
 
 func runInstalledServiceAcceptance(t *testing.T, inputs acceptanceInputs, prefix string) {
 	binary := buildTransportFixture(t, "openlinker-agent-node", ".")
-	stableDir := os.Getenv("RUNNER_TEMP")
-	if stableDir == "" {
+	parent := os.Getenv("RUNNER_TEMP")
+	if parent == "" {
 		t.Fatal("RUNNER_TEMP is required so the installed unit points at a binary outside the test directory")
 	}
-	stable := filepath.Join(stableDir, "openlinker-agent-node-service-acceptance-"+prefix)
+	stableDir, err := os.MkdirTemp(parent, "openlinker-agent-node-acceptance-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stableDir) })
+	stable := filepath.Join(stableDir, "openlinker-agent-node")
 	raw, err := os.ReadFile(binary)
 	if err != nil {
 		t.Fatal(err)
@@ -507,7 +799,7 @@ func runInstalledServiceAcceptance(t *testing.T, inputs acceptanceInputs, prefix
 	if err := os.WriteFile(stable, raw, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	runServiceAcceptance(t, installedDriver{t: t, binary: stable}, inputs, fmt.Sprintf("%s%d", prefix, os.Getpid()%100000))
+	runServiceAcceptance(t, installedDriver{t: t, binary: stable}, inputs, prefix)
 }
 
 func TestServiceAcceptance(t *testing.T) {

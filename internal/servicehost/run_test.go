@@ -36,7 +36,7 @@ func TestOpenRunReadsEnvironmentAndConsumesStartRequestOnce(t *testing.T) {
 		t.Fatalf("environment PATH = %q %v", value, ok)
 	}
 	mustNotExist(t, filepath.Join(dir, startRequestName))
-	first.Report(PhaseLocked, "")
+	first.Report(PhaseLocked, ReasonNone)
 	raw, err := os.ReadFile(filepath.Join(dir, markerName(id)))
 	if err != nil {
 		t.Fatal(err)
@@ -59,8 +59,8 @@ func TestOpenRunReadsEnvironmentAndConsumesStartRequestOnce(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, markerName(id))); err != nil {
 		t.Fatal(err)
 	}
-	second.Report(PhaseLocked, "")
-	second.Report(PhaseReady, "")
+	second.Report(PhaseLocked, ReasonNone)
+	second.Report(PhaseReady, ReasonNone)
 	for _, entry := range leftovers(t, dir) {
 		if strings.HasPrefix(entry, "start-") {
 			t.Fatalf("a later start wrote a marker for a consumed request: %s", entry)
@@ -93,7 +93,7 @@ func TestOpenRunRejectsMalformedStartRequest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		run.Report(PhaseLocked, "")
+		run.Report(PhaseLocked, ReasonNone)
 		for _, entry := range leftovers(t, dir) {
 			if strings.HasPrefix(entry, "start-") {
 				t.Fatalf("malformed request %q produced %s", content, entry)
@@ -125,7 +125,7 @@ func TestRunReportsExitReasonForStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run.Report(PhaseExited, "configuration: OPENLINKER_AGENT_NODE_CAPACITY must be a non-negative integer")
+	run.Report(PhaseExited, ReasonConfigurationInvalid)
 	raw, err := os.ReadFile(filepath.Join(dir, statusFileName))
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func TestRunReportsExitReasonForStatus(t *testing.T) {
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		t.Fatal(err)
 	}
-	if latest.Phase != PhaseExited || !strings.Contains(latest.Reason, "OPENLINKER_AGENT_NODE_CAPACITY") {
+	if latest.Phase != PhaseExited || latest.Reason != ReasonConfigurationInvalid {
 		t.Fatalf("status file = %#v", latest)
 	}
 }

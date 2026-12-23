@@ -24,7 +24,10 @@ type fakeManager struct {
 	restartErr  error
 	stateErr    error
 	onStart     func(name string)
+	onStop      func(name string)
 	stopKeeps   bool
+	stateHook   func(name string, call int) (UnitState, error, bool)
+	stateCalls  int
 	active      map[string]bool
 	pid         map[string]int
 	lastExit    map[string]string
@@ -68,8 +71,8 @@ func (manager *fakeManager) UnitPath(name string) string {
 }
 
 func (manager *fakeManager) Unit(spec UnitSpec) ([]byte, error) {
-	return []byte(fmt.Sprintf("name=%s\nexecutable=%s\narguments=%s\nworkdir=%s\npath=%s\nstop=%s\n",
-		spec.Name, spec.Executable, strings.Join(spec.Arguments, " "), spec.WorkingDirectory, spec.Path, spec.StopTimeout)), nil
+	return []byte(fmt.Sprintf("name=%s\nexecutable=%s\narguments=%s\nworkdir=%s\npath=%s\nhome=%s\nconfig=%s\nstop=%s\n",
+		spec.Name, spec.Executable, strings.Join(spec.Arguments, " "), spec.WorkingDirectory, spec.Path, spec.HomeDir, spec.ConfigDir, spec.StopTimeout)), nil
 }
 
 func (manager *fakeManager) LogFile(name string) string {
@@ -101,6 +104,9 @@ func (manager *fakeManager) Start(_ context.Context, name string) error {
 
 func (manager *fakeManager) Stop(_ context.Context, name string) error {
 	manager.record("stop " + name)
+	if manager.onStop != nil {
+		manager.onStop(name)
+	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if !manager.stopKeeps {
@@ -122,6 +128,15 @@ func (manager *fakeManager) Removed(_ context.Context, name string) error {
 
 func (manager *fakeManager) State(_ context.Context, name string) (UnitState, error) {
 	manager.record("state " + name)
+	manager.mu.Lock()
+	manager.stateCalls++
+	hook, call := manager.stateHook, manager.stateCalls
+	manager.mu.Unlock()
+	if hook != nil {
+		if state, err, handled := hook(name, call); handled {
+			return state, err
+		}
+	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if manager.stateErr != nil {
@@ -184,7 +199,7 @@ func newTestHost(t *testing.T) *testHost {
 			}
 			dataDir, _ := environment.Lookup(testDataDirKey)
 			executable, _ := environment.Lookup("TEST_EXECUTABLE")
-			return Settings{DataDir: dataDir, Executable: executable}, nil
+			return Settings{DataDir: dataDir, Executable: executable, ExecutableSetting: "TEST_EXECUTABLE"}, nil
 		},
 		DataDirKey:   testDataDirKey,
 		Now:          clock.Now,
@@ -226,9 +241,9 @@ func (fixture *testHost) reportOnStart(phases ...Phase) {
 			panic(err)
 		}
 		for _, phase := range phases {
-			reason := ""
+			reason := ReasonNone
 			if phase == PhaseExited {
-				reason = "fixture exit reason"
+				reason = ReasonDataDirInUse
 			}
 			run.Report(phase, reason)
 		}
@@ -265,4 +280,20 @@ func leftovers(t *testing.T, dir string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
+}
+
+func (fixture *testHost) running() UnitState {
+	return UnitState{Active: true, PID: os.Getpid(), Detail: "running"}
+}
+
+func (fixture *testHost) startMarker(t *testing.T, name string) marker {
+	t.Helper()
+	if len(fixture.ids) == 0 {
+		t.Fatal("no start identifier was generated")
+	}
+	value, found := readMarker(fixture.ServiceDir(name), fixture.ids[len(fixture.ids)-1])
+	if !found {
+		t.Fatal("the service wrote no marker for this start")
+	}
+	return value
 }

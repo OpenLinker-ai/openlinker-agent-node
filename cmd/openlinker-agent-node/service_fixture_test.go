@@ -444,11 +444,24 @@ func newServiceSandbox(t *testing.T, binary string) *serviceSandbox {
 }
 
 func (sandbox *serviceSandbox) childEnv() []string {
-	env := []string{
-		"HOME=" + sandbox.home,
-		"PATH=" + sandbox.shims + string(os.PathListSeparator) + os.Getenv("PATH"),
+	env := append([]string(nil), sandbox.extraEnv...)
+	env = append(env,
+		"HOME="+sandbox.home,
+		"PATH="+sandbox.shims+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	if runtime.GOOS == "linux" {
+		env = append(env, "XDG_CONFIG_HOME="+sandbox.host.ConfigDir)
 	}
-	return append(env, sandbox.extraEnv...)
+	return env
+}
+
+func (sandbox *serviceSandbox) unitEnv(spec servicehost.UnitSpec) []string {
+	env := append([]string(nil), sandbox.extraEnv...)
+	env = append(env, "HOME="+spec.HomeDir, "PATH="+sandbox.shims+string(os.PathListSeparator)+spec.Path)
+	if runtime.GOOS == "linux" {
+		env = append(env, "XDG_CONFIG_HOME="+spec.ConfigDir)
+	}
+	return env
 }
 
 func (sandbox *serviceSandbox) command(args ...string) (stdout, stderr string, err error) {
@@ -543,7 +556,7 @@ func (manager *processManager) spawn(name string) (*managedProcess, error) {
 	}
 	command := exec.Command(spec.Executable, spec.Arguments...)
 	command.Dir = spec.WorkingDirectory
-	command.Env = manager.sandbox.childEnv()
+	command.Env = manager.sandbox.unitEnv(spec)
 	command.Stdout, command.Stderr = logFile, logFile
 	if err := command.Start(); err != nil {
 		_ = logFile.Close()
@@ -654,6 +667,11 @@ func (manager *processManager) State(_ context.Context, name string) (servicehos
 func (manager *processManager) pid(name string) int {
 	state, _ := manager.State(context.Background(), name)
 	return state.PID
+}
+
+func (manager *processManager) lastExit(name string) string {
+	state, _ := manager.State(context.Background(), name)
+	return state.LastExit
 }
 
 func (manager *processManager) startCount(name string) int {

@@ -183,7 +183,7 @@ func TestStatusReportsUnitProcessPlatformExitAndLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run.Report(PhaseLocked, "")
+	run.Report(PhaseLocked, ReasonNone)
 	fixture.manager.mu.Lock()
 	fixture.manager.pid["alpha"] = os.Getpid()
 	fixture.manager.mu.Unlock()
@@ -191,14 +191,14 @@ func TestStatusReportsUnitProcessPlatformExitAndLog(t *testing.T) {
 		t.Fatalf("locked status = %#v %v", status, err)
 	}
 
-	run.Report(PhaseExited, "data directory is in use by another process")
+	run.Report(PhaseExited, ReasonDataDirInUse)
 	fixture.manager.mu.Lock()
 	fixture.manager.active["alpha"], fixture.manager.pid["alpha"] = false, 0
 	fixture.manager.lastExit["alpha"] = "exit code 1"
 	fixture.manager.mu.Unlock()
 	status, err = fixture.Status(ctx, "alpha")
 	if err != nil || status.Active || status.Connected || status.PID != 0 || status.State != "stopped" ||
-		status.LastExit != "exit code 1" || status.LastExitReason != "data directory is in use by another process" {
+		status.LastExit != "exit code 1" || status.LastExitReason != ReasonDataDirInUse.Description() {
 		t.Fatalf("exited status = %#v %v", status, err)
 	}
 }

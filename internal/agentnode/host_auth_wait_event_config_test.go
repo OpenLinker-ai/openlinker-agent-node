@@ -42,9 +42,68 @@ func TestHostAuthWaitStatusEventIsOffByDefault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(report), "host_auth_wait_status_event") {
-				t.Fatalf("the default configuration report changed shape: %s", report)
+			want := `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"` + provider +
+				`","web_search":true,"session_isolation":"native","session_reuse":true,"host_auth_concurrency":"serial","mock":false}}`
+			if string(report) != want {
+				t.Fatalf("the default configuration report differs from the base revision:\n%s\nwant:\n%s", report, want)
 			}
+		}
+	}
+}
+
+func TestDefaultConfigurationReportsMatchTheBaseRevision(t *testing.T) {
+	workspace := t.TempDir()
+	for _, scenario := range []struct {
+		values map[string]string
+		want   string
+	}{
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "http", "OPENLINKER_AGENT_NODE_HTTP_URL": "http://127.0.0.1:1/run"},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1}`},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CODEX_WORKSPACE": workspace},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"codex","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "claude", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE": workspace},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"claude","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+	} {
+		for _, value := range []string{"", "false"} {
+			values := map[string]string{HostAuthWaitStatusEventEnvironment: value}
+			for key, setting := range scenario.values {
+				values[key] = setting
+			}
+			node, err := NewFromLookup(func(key string) string { return values[key] })
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := json.Marshal(node.ConfigurationReport())
+			if err != nil || string(report) != scenario.want {
+				t.Fatalf("default report for %s:\n%s\nwant:\n%s (%v)", scenario.values["OPENLINKER_AGENT_NODE_ADAPTER"], report, scenario.want, err)
+			}
+		}
+	}
+}
+
+func TestAdapterExecutableNamesItsSetting(t *testing.T) {
+	workspace := t.TempDir()
+	for _, scenario := range []struct {
+		values              map[string]string
+		setting, executable string
+	}{
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "http"}},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "a2a"}},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "command", "OPENLINKER_AGENT_NODE_COMMAND": "my-agent"},
+			setting: "OPENLINKER_AGENT_NODE_COMMAND", executable: "my-agent"},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "claude", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE": workspace},
+			setting: "OPENLINKER_AGENT_NODE_CLAUDE_BIN", executable: "claude"},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CODEX_WORKSPACE": workspace,
+			"OPENLINKER_AGENT_NODE_CODEX_BIN": "/opt/tools/codex"}, setting: "OPENLINKER_AGENT_NODE_CODEX_BIN", executable: "/opt/tools/codex"},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_CODEX_MOCK_RESPONSE": "mock"}},
+	} {
+		node, err := NewFromLookup(func(key string) string { return scenario.values[key] })
+		if err != nil {
+			t.Fatal(err)
+		}
+		setting, executable := node.AdapterExecutable()
+		if setting != scenario.setting || executable != scenario.executable {
+			t.Fatalf("%v: executable = %q %q", scenario.values, setting, executable)
 		}
 	}
 }

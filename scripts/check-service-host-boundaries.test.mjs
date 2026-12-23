@@ -56,9 +56,12 @@ test("the service host stays outside the SDK, the Node host and the public leave
   const baseline = check();
   assert.equal(baseline.results.length, 4, "the service host check must not change the library graphs");
   assert.equal(baseline.production_results.length, 1);
-  assert.equal(baseline.service_host_results.length, 1);
-  assert.equal(baseline.service_host_results[0].scope, "./internal/servicehost/...");
-  assert.ok(baseline.service_host_results[0].packages > 0);
+  assert.equal(baseline.service_host_results.length, 2);
+  assert.deepEqual(baseline.service_host_results.map((result) => result.cgo_enabled), ["0", "1"]);
+  for (const result of baseline.service_host_results) {
+    assert.equal(result.scope, "./internal/servicehost/...");
+    assert.ok(result.packages > 0);
+  }
 
   await serviceHost(`import _ "${sdk}"`);
   assert.throws(() => check(), /forbidden service host package: github\.com\/OpenLinker-ai\/openlinker-go/, "the service host must not reach the SDK store or Worker");
@@ -74,6 +77,13 @@ test("the service host stays outside the SDK, the Node host and the public leave
   assert.throws(() => check(["windows/amd64"]), /forbidden service host package/, "a platform file must obey the same rule");
   await rm(join(root, "internal/servicehost/store_windows.go"));
 
+  await file(join(root, "internal/servicehost/store_cgo.go"), `//go:build cgo\n\npackage servicehost\nimport _ "${sdk}"\n`);
+  assert.throws(() => check(), /forbidden service host package/, "a file built only with cgo must obey the same rule");
+  await rm(join(root, "internal/servicehost/store_cgo.go"));
+  await file(join(root, "internal/servicehost/store_nocgo.go"), `//go:build !cgo\n\npackage servicehost\nimport _ "${sdk}"\n`);
+  assert.throws(() => check(), /forbidden service host package/, "a file built only without cgo must obey the same rule");
+  await rm(join(root, "internal/servicehost/store_nocgo.go"));
+
   await file(join(root, "internal/servicehost/host_test.go"), `package servicehost\nimport (\n "testing"\n _ "${sdk}"\n)\nfunc TestFixture(t *testing.T) {}\n`);
   assert.throws(() => check(), /forbidden service host package/, "service host tests must not open the SDK store either");
   await rm(join(root, "internal/servicehost/host_test.go"));
@@ -83,7 +93,7 @@ test("the service host stays outside the SDK, the Node host and the public leave
   await file(join(root, "pkg/adapters/value.go"), `package adapters\nimport _ "${leaf}"\nconst Value = 1\n`);
   const all = ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"];
   const recovered = check(all);
-  assert.deepEqual(recovered.service_host_results.map((result) => result.target), all);
+  assert.deepEqual(recovered.service_host_results.map((result) => `${result.target}/${result.cgo_enabled}`), all.flatMap((target) => [`${target}/0`, `${target}/1`]));
 
   await rm(join(root, "internal/servicehost"), { recursive: true, force: true });
   await file(commandPath, `package main\nimport _ "${nodeModule}/internal/agentnode"\nfunc main() {}\n`);

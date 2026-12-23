@@ -152,7 +152,7 @@ func TestServiceInstallUsesCheckConfigValidation(t *testing.T) {
 		t.Setenv("OPENLINKER_AGENT_NODE_CAPACITY", "invalid")
 		t.Setenv("OPENLINKER_AGENT_NODE_ADAPTER", "module")
 		settings, err := sandbox.host.Validate(mustEnvironment(t, append(append([]string(nil), valid...), "OPENLINKER_AGENT_NODE_DATA_DIR="+dataDir)))
-		if err != nil || settings.DataDir != dataDir || settings.Executable != "" {
+		if err != nil || settings.DataDir != dataDir || settings.Executable != "" || settings.ExecutableSetting != "" {
 			t.Fatalf("validation read the installing shell: %#v %v", settings, err)
 		}
 	})
@@ -167,7 +167,7 @@ func TestServiceInstallUsesCheckConfigValidation(t *testing.T) {
 			"OPENLINKER_AGENT_NODE_ADAPTER=claude",
 			"OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir,
 		}))
-		if err != nil || settings.Executable != "claude" {
+		if err != nil || settings.Executable != "claude" || settings.ExecutableSetting != "OPENLINKER_AGENT_NODE_CLAUDE_BIN" {
 			t.Fatalf("native validation with the service home = %#v %v", settings, err)
 		}
 		settings, err = sandbox.host.Validate(mustEnvironment(t, []string{
@@ -175,7 +175,7 @@ func TestServiceInstallUsesCheckConfigValidation(t *testing.T) {
 			"OPENLINKER_AGENT_NODE_COMMAND=my-agent",
 			"OPENLINKER_AGENT_NODE_DATA_DIR=" + dataDir,
 		}))
-		if err != nil || settings.Executable != "my-agent" {
+		if err != nil || settings.Executable != "my-agent" || settings.ExecutableSetting != "OPENLINKER_AGENT_NODE_COMMAND" {
 			t.Fatalf("command adapter executable = %#v %v", settings, err)
 		}
 	})
@@ -193,6 +193,8 @@ func mustEnvironment(t *testing.T, lines []string) servicehost.Environment {
 type serviceStatusJSON struct {
 	Name           string `json:"name"`
 	Installed      bool   `json:"installed"`
+	Incomplete     bool   `json:"install_incomplete"`
+	UnitPath       string `json:"unit_path"`
 	Active         bool   `json:"active"`
 	State          string `json:"state"`
 	PID            int    `json:"pid"`
@@ -476,8 +478,11 @@ func TestServiceLifecycleWithCompiledNode(t *testing.T) {
 		if !errors.Is(err, servicehost.ErrStartFailed) || stdout != "" {
 			t.Fatalf("install with a missing provider = %v %q\nlogs: %s", err, stdout, sandbox.logs("alpha"))
 		}
-		if !strings.Contains(stderr, "warning:") || !strings.Contains(stderr, "provider-that-is-not-installed") || !strings.Contains(stderr, "PATH") {
+		if !strings.Contains(stderr, "warning:") || !strings.Contains(stderr, "OPENLINKER_AGENT_NODE_CLAUDE_BIN") || !strings.Contains(stderr, "PATH") {
 			t.Fatalf("the failed install did not print the PATH warning: %q", stderr)
+		}
+		if strings.Contains(stderr, "provider-that-is-not-installed") || strings.Contains(stderr, serviceUnitPath) {
+			t.Fatalf("the warning prints configured values: %q", stderr)
 		}
 		if core.discoveryRequests.Load() != 0 {
 			t.Fatal("a Node without its provider reached the platform")
@@ -561,15 +566,16 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 			lines  func(sandbox *serviceSandbox, dataDir string) []string
 			hold   bool
 			reason string
+			code   string
 		}{
 			"missing service.env": {reason: "not installed"},
-			"invalid configuration": {reason: "OPENLINKER_AGENT_NODE_CAPACITY", lines: func(sandbox *serviceSandbox, dataDir string) []string {
+			"invalid configuration": {reason: "OPENLINKER_AGENT_NODE_CAPACITY", code: "configuration_invalid", lines: func(sandbox *serviceSandbox, dataDir string) []string {
 				return append(sandbox.httpEnvironment(core, backend, dataDir), "OPENLINKER_AGENT_NODE_CAPACITY=invalid")
 			}},
-			"relative data directory": {reason: "absolute", lines: func(sandbox *serviceSandbox, dataDir string) []string {
+			"relative data directory": {reason: "absolute", code: "data_dir_not_absolute", lines: func(sandbox *serviceSandbox, dataDir string) []string {
 				return sandbox.httpEnvironment(core, backend, "relative/runtime")
 			}},
-			"held data directory": {reason: "in use", hold: true, lines: func(sandbox *serviceSandbox, dataDir string) []string {
+			"held data directory": {reason: "in use", code: "data_dir_in_use", hold: true, lines: func(sandbox *serviceSandbox, dataDir string) []string {
 				return sandbox.httpEnvironment(core, backend, dataDir)
 			}},
 		} {
@@ -605,7 +611,7 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 					return
 				}
 				for _, file := range []string{"status.json", "start-" + startID + ".json"} {
-					if status := readStatus(t, sandbox, file); status.Phase != "exited" || !strings.Contains(status.Reason, scenario.reason) || status.PID == 0 {
+					if status := readStatus(t, sandbox, file); status.Phase != "exited" || status.Reason != scenario.code || status.PID == 0 {
 						t.Fatalf("%s = %#v", file, status)
 					}
 				}
@@ -685,7 +691,7 @@ func TestServiceRunWithCompiledNode(t *testing.T) {
 		if core.discoveryRequests.Load() == discoveries {
 			t.Fatal("the unreachable start never asked the platform")
 		}
-		if status := readStatus(t, sandbox, "status.json"); status.Phase != "exited" || status.Reason == "" {
+		if status := readStatus(t, sandbox, "status.json"); status.Phase != "exited" || status.Reason != "node_stopped_with_error" {
 			t.Fatalf("status after the unreachable start = %#v", status)
 		}
 		after, spool := reopenStore(t, dataDir)

@@ -66,7 +66,8 @@ func TestInstallWritesPrivateFilesStartsAndConfirmsReady(t *testing.T) {
 	}
 	wantUnit, _ := fixture.manager.Unit(UnitSpec{
 		Name: "alpha", Executable: fixture.Executable, Arguments: []string{"service", "run", "--name", "alpha"},
-		WorkingDirectory: fixture.HomeDir, Path: fixture.manager.DefaultPath(), StopTimeout: fixture.StopTimeout,
+		WorkingDirectory: fixture.HomeDir, Path: fixture.manager.DefaultPath(), HomeDir: fixture.HomeDir, ConfigDir: fixture.ConfigDir,
+		StopTimeout: fixture.StopTimeout,
 	})
 	if !bytes.Equal(unit, wantUnit) {
 		t.Fatalf("unit = %s\nwant %s", unit, wantUnit)
@@ -271,7 +272,7 @@ func TestInstallRollsBackWhenServiceExits(t *testing.T) {
 	_, err := fixture.Install(context.Background(), InstallOptions{
 		Name: "alpha", EnvFile: fixture.envFile(t, "OPENLINKER_AGENT_TOKEN="+tokenCanary, testDataDirKey+"="+fixture.dataDir("alpha")),
 	})
-	if !errors.Is(err, ErrStartFailed) || !strings.Contains(err.Error(), "fixture exit reason") || errors.Is(err, ErrRollbackIncomplete) {
+	if !errors.Is(err, ErrStartFailed) || !strings.Contains(err.Error(), ReasonDataDirInUse.Description()) || errors.Is(err, ErrRollbackIncomplete) {
 		t.Fatalf("exit error = %v", err)
 	}
 	if fixture.clock.Now().Sub(started) >= fixture.StartTimeout {
@@ -362,11 +363,11 @@ func TestInstallIgnoresStaleAndLateMarkers(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		if err := writeMarker(dir, late, marker{StartID: late, Phase: PhaseExited, PID: os.Getpid(), Reason: "late exit of an older start"}); err != nil {
+		if err := writeMarker(dir, late, marker{StartID: late, Phase: PhaseExited, PID: os.Getpid(), Reason: ReasonStartFailed}); err != nil {
 			panic(err)
 		}
-		run.Report(PhaseLocked, "")
-		run.Report(PhaseReady, "")
+		run.Report(PhaseLocked, ReasonNone)
+		run.Report(PhaseReady, ReasonNone)
 	}
 	report, err := fixture.Install(context.Background(), InstallOptions{
 		Name: "alpha", EnvFile: fixture.envFile(t, testDataDirKey+"="+fixture.dataDir("alpha")),
@@ -403,8 +404,8 @@ func TestInstallFailsWhenAnotherProcessAnswered(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		run.Report(PhaseLocked, "")
-		run.Report(PhaseReady, "")
+		run.Report(PhaseLocked, ReasonNone)
+		run.Report(PhaseReady, ReasonNone)
 		fixture.manager.mu.Lock()
 		fixture.manager.pid[name] = os.Getpid() + 1
 		fixture.manager.mu.Unlock()
@@ -498,7 +499,7 @@ func TestInstallWarnsWhenExecutableIsNotOnServicePath(t *testing.T) {
 			}
 			warned := false
 			for _, warning := range report.Warnings {
-				if strings.Contains(warning, "claude") && strings.Contains(warning, "PATH") {
+				if strings.Contains(warning, "TEST_EXECUTABLE") && strings.Contains(warning, "PATH") {
 					warned = true
 				}
 			}
@@ -625,7 +626,7 @@ func TestFailedInstallStillReportsTheExecutableWarning(t *testing.T) {
 	if !errors.Is(err, ErrStartFailed) {
 		t.Fatalf("install error = %v", err)
 	}
-	if len(report.Warnings) != 1 || !strings.Contains(report.Warnings[0], "claude") || !strings.Contains(report.Warnings[0], "PATH") {
+	if len(report.Warnings) != 1 || !strings.Contains(report.Warnings[0], "TEST_EXECUTABLE") || !strings.Contains(report.Warnings[0], "PATH") {
 		t.Fatalf("a failed install dropped the warning that explains it: %v", report.Warnings)
 	}
 	fixture.manager.startErr = errors.New("bootstrap failed")

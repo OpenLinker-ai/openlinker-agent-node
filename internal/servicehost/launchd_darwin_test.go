@@ -88,7 +88,8 @@ func TestLaunchdUnitDescribesALoginAgentThatRestartsAfterACrash(t *testing.T) {
 	}
 	raw, err := manager.Unit(UnitSpec{
 		Name: "alpha", Executable: "/opt/Open Linker/openlinker-agent-node", Arguments: []string{"service", "run", "--name", "alpha"},
-		WorkingDirectory: "/Users/a&b <c>", Path: manager.DefaultPath(), StopTimeout: 25 * time.Second,
+		WorkingDirectory: "/Users/a&b <c>", Path: manager.DefaultPath(), HomeDir: "/Users/a&b <c>",
+		ConfigDir: "/Users/a&b <c>/Library/Application Support", StopTimeout: 25 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +98,7 @@ func TestLaunchdUnitDescribesALoginAgentThatRestartsAfterACrash(t *testing.T) {
 	want := strings.Join([]string{
 		"Label", "ai.openlinker.agent-node.alpha",
 		"ProgramArguments", "/opt/Open Linker/openlinker-agent-node", "service", "run", "--name", "alpha",
-		"EnvironmentVariables", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+		"EnvironmentVariables", "HOME", "/Users/a&b <c>", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
 		"WorkingDirectory", "/Users/a&b <c>",
 		"RunAtLoad", "<true>",
 		"KeepAlive", "SuccessfulExit", "<false>",
@@ -112,9 +113,11 @@ func TestLaunchdUnitDescribesALoginAgentThatRestartsAfterACrash(t *testing.T) {
 		t.Fatalf("plist header: %s", raw)
 	}
 	for _, unsafe := range []UnitSpec{
-		{Name: "alpha", Executable: "/bin/node\nextra", WorkingDirectory: "/Users/x", Path: "/bin", StopTimeout: time.Second},
-		{Name: "alpha", Executable: "relative/node", WorkingDirectory: "/Users/x", Path: "/bin", StopTimeout: time.Second},
-		{Name: "alpha", Executable: "/bin/node", WorkingDirectory: "/Users/x\x00", Path: "/bin", StopTimeout: time.Second},
+		{Name: "alpha", Executable: "/bin/node\nextra", WorkingDirectory: "/Users/x", Path: "/bin", HomeDir: "/Users/x", ConfigDir: "/Users/x/c", StopTimeout: time.Second},
+		{Name: "alpha", Executable: "relative/node", WorkingDirectory: "/Users/x", Path: "/bin", HomeDir: "/Users/x", ConfigDir: "/Users/x/c", StopTimeout: time.Second},
+		{Name: "alpha", Executable: "/bin/node", WorkingDirectory: "/Users/x\x00", Path: "/bin", HomeDir: "/Users/x", ConfigDir: "/Users/x/c", StopTimeout: time.Second},
+		{Name: "alpha", Executable: "/bin/node", WorkingDirectory: "/Users/x", Path: "/bin", HomeDir: "relative/home", ConfigDir: "/Users/x/c", StopTimeout: time.Second},
+		{Name: "alpha", Executable: "/bin/node", WorkingDirectory: "/Users/x", Path: "/bin", HomeDir: "/Users/x", ConfigDir: "", StopTimeout: time.Second},
 	} {
 		if _, err := manager.Unit(unsafe); err == nil {
 			t.Fatalf("unsafe unit accepted: %#v", unsafe)
@@ -150,6 +153,28 @@ func TestLaunchdCommands(t *testing.T) {
 	}
 	if advisories := manager.Advisories(ctx); len(advisories) != 0 {
 		t.Fatalf("advisories = %v", advisories)
+	}
+
+	for _, benign := range []CommandResult{
+		{ExitCode: 113, Output: "Could not find specified service"},
+		{ExitCode: 36, Output: "Boot-out failed: 36: Operation now in progress"},
+		{ExitCode: 0},
+	} {
+		runner.results["launchctl bootout"] = benign
+		if err := manager.Stop(ctx, "alpha"); err != nil {
+			t.Fatalf("bootout answer %#v was treated as a failure: %v", benign, err)
+		}
+	}
+	for _, failure := range []CommandResult{
+		{ExitCode: 1, Output: "Boot-out failed: 1: Operation not permitted"},
+		{ExitCode: 125, Output: "Boot-out failed: 125: Domain does not support specified action"},
+		{ExitCode: -1, Output: ""},
+		{ExitCode: 5, Output: "Boot-out failed: 5: Input/output error"},
+	} {
+		runner.results["launchctl bootout"] = failure
+		if err := manager.Stop(ctx, "alpha"); err == nil {
+			t.Fatalf("bootout failure %#v was ignored", failure)
+		}
 	}
 
 	runner.results["launchctl bootstrap"] = CommandResult{ExitCode: 5, Output: "Bootstrap failed: 5: Input/output error"}
@@ -193,5 +218,24 @@ func TestLaunchdState(t *testing.T) {
 	}
 	if got := runner.recorded(); got[len(got)-1] != "launchctl print gui/501/ai.openlinker.agent-node.alpha" {
 		t.Fatalf("state command = %v", got)
+	}
+	runner.results["launchctl print"] = CommandResult{ExitCode: 113, Output: ""}
+	if state, err = manager.State(ctx, "alpha"); err != nil || state.Active || state.Detail != "not loaded" {
+		t.Fatalf("exit 113 without text = %#v %v", state, err)
+	}
+	for _, failure := range []CommandResult{
+		{ExitCode: 1, Output: "Operation not permitted while System Integrity Protection is engaged"},
+		{ExitCode: -1, Output: ""},
+		{ExitCode: 64, Output: "Usage: launchctl print <service-target>"},
+		{ExitCode: 125, Output: "Domain does not support specified action"},
+	} {
+		runner.results["launchctl print"] = failure
+		if state, err := manager.State(ctx, "alpha"); err == nil {
+			t.Fatalf("a failed query %#v was read as a stopped service: %#v", failure, state)
+		}
+	}
+	runner.results["launchctl print"] = CommandResult{Output: "gui/501/ai.openlinker.agent-node.alpha = {\n\tstate = running\n\tpid = not-a-number\n}\n"}
+	if state, err = manager.State(ctx, "alpha"); err != nil || !state.Active || state.PID != 0 {
+		t.Fatalf("a loaded job without a readable pid = %#v %v", state, err)
 	}
 }
