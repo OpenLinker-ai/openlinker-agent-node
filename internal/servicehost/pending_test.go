@@ -224,6 +224,13 @@ func TestRunDoesNotServeAPendingInstallWhoseInstallerIsGone(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, installLockName)); err != nil {
 		t.Fatal(err)
 	}
+	request()
+	if absent, err := fixture.OpenRun("alpha"); err != nil || absent.MayServe() {
+		t.Fatalf("a missing install lock counted as a live installer: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, installLockName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("checking a missing install lock created or changed it: %v", err)
+	}
 	if err := os.Symlink(filepath.Join(fixture.root, "elsewhere-lock"), filepath.Join(dir, installLockName)); err != nil {
 		t.Fatal(err)
 	}

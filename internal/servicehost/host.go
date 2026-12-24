@@ -273,14 +273,14 @@ func (host *Host) stopAndRemove(ctx context.Context, name string) error {
 	deadline := host.Now().Add(host.StopTimeout + stopConfirmMargin)
 	for {
 		state, err := host.Manager.State(ctx, name)
-		if err == nil && !state.Active {
+		if err == nil && state.Job == JobStopped {
 			break
 		}
 		if !host.Now().Before(deadline) {
 			if err != nil {
 				return fmt.Errorf("%w: %v", ErrStopUnconfirmed, err)
 			}
-			return fmt.Errorf("%w: it is still %s", ErrStopUnconfirmed, state.Detail)
+			return fmt.Errorf("%w: it is still %s", ErrStopUnconfirmed, state.description())
 		}
 		host.Sleep(host.PollInterval)
 	}

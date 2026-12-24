@@ -208,6 +208,15 @@ func TestSystemdState(t *testing.T) {
 			t.Fatalf("%s was read as %q: %v", label, state.Job, err)
 		}
 	}
+	for label, output := range map[string]string{
+		"missing MainPID": "LoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+		"invalid MainPID": "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=not-a-number\n",
+	} {
+		runner.results["systemctl --user show"] = CommandResult{Output: output}
+		if state, err := manager.State(ctx, "alpha"); err != nil || state.Job != JobUnsettled {
+			t.Fatalf("%s was read as %q: %v", label, state.Job, err)
+		}
+	}
 	for _, load := range []string{"masked", "error", "bad-setting", "stub", "merged", "hibernated"} {
 		runner.results["systemctl --user show"] = CommandResult{Output: "LoadState=" + load + "\nActiveState=inactive\nSubState=dead\nMainPID=0\n"}
 		if state, err := manager.State(ctx, "alpha"); err == nil {

@@ -223,6 +223,10 @@ func TestLaunchdState(t *testing.T) {
 	if state, err = manager.State(ctx, "alpha"); err != nil || state.Job != JobStopped || state.Detail != "not loaded" {
 		t.Fatalf("exit 113 without text = %#v %v", state, err)
 	}
+	runner.results["launchctl print"] = CommandResult{ExitCode: 0, Output: "state = running\nCould not find service in an environment value\n"}
+	if state, err = manager.State(ctx, "alpha"); err != nil || state.Job == JobStopped {
+		t.Fatalf("a successful launchctl query with a matching string was read as stopped: %#v %v", state, err)
+	}
 	for _, failure := range []CommandResult{
 		{ExitCode: 1, Output: "Operation not permitted while System Integrity Protection is engaged"},
 		{ExitCode: -1, Output: ""},

@@ -27,11 +27,29 @@ type UnitSpec struct {
 	StopTimeout      time.Duration
 }
 
+type JobState string
+
+const (
+	JobRunning   JobState = "running"
+	JobStopped   JobState = "stopped"
+	JobUnsettled JobState = "unsettled"
+)
+
 type UnitState struct {
-	Active   bool
+	Job      JobState
 	PID      int
 	Detail   string
 	LastExit string
+}
+
+func (state UnitState) description() string {
+	switch {
+	case state.Detail != "":
+		return state.Detail
+	case state.Job == JobRunning || state.Job == JobStopped:
+		return string(state.Job)
+	}
+	return "in an unconfirmed state"
 }
 
 type Manager interface {

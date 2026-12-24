@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,7 @@ const (
 	startRequestName   = "start-request"
 	startClaimPrefix   = "start-claim-"
 	pendingInstallName = "install.pending"
+	installLockName    = "install.lock"
 	statusFileName     = "status.json"
 	markerPrefix       = "start-"
 	markerSuffix       = ".json"
@@ -111,12 +113,38 @@ func writeMarker(dir, id string, value marker) error {
 	return appfiles.WritePrivateJSON(filepath.Join(dir, markerName(id)), value)
 }
 
-func readSmallFile(path string) ([]byte, bool) {
+func readManagedFile(path string, limit int64) ([]byte, error) {
+	unsafe := fmt.Errorf("%w: %s is not a regular file", ErrUnsafePath, path)
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maximumMarkerSize {
-		return nil, false
+	if err != nil {
+		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	if !info.Mode().IsRegular() {
+		return nil, unsafe
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|openNoFollow|openNonBlock, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if info, err = file.Stat(); err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, unsafe
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, limit)
+	}
+	return raw, nil
+}
+
+func readSmallFile(path string) ([]byte, bool) {
+	raw, err := readManagedFile(path, maximumMarkerSize)
 	return raw, err == nil
 }
 
@@ -180,11 +208,36 @@ func clearStartFiles(dir string) {
 		return
 	}
 	for _, entry := range entries {
-		name := entry.Name()
-		if name == startRequestName || strings.HasPrefix(name, markerPrefix) {
+		if name := entry.Name(); startFileName(name) {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
+}
+
+func startFileName(name string) bool {
+	if name == startRequestName {
+		return true
+	}
+	if id, claim := strings.CutPrefix(name, startClaimPrefix); claim {
+		return validStartID(id)
+	}
+	id, prefixed := strings.CutPrefix(name, markerPrefix)
+	id, suffixed := strings.CutSuffix(id, markerSuffix)
+	return prefixed && suffixed && validStartID(id)
+}
+
+func installerAlive(dir string) bool {
+	path := filepath.Join(dir, installLockName)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	lock, err := appfiles.AcquireLock(path)
+	if err == nil {
+		_ = lock.Release()
+		return false
+	}
+	return errors.Is(err, appfiles.ErrLockBusy)
 }
 
 func claimStartRequest(dir, runID string) string {
@@ -222,7 +275,14 @@ func (host *Host) OpenRun(name string) (*Run, error) {
 		return nil, err
 	}
 	dir := host.ServiceDir(name)
-	raw, err := os.ReadFile(host.EnvPath(name))
+	present, err := host.serviceDirPresent(name)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("service %q: %w (%s is missing)", name, ErrNotInstalled, host.EnvPath(name))
+	}
+	raw, err := readManagedFile(host.EnvPath(name), maximumEnvironmentBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("service %q: %w (%s is missing)", name, ErrNotInstalled, host.EnvPath(name))
 	}
@@ -255,7 +315,10 @@ func (run *Run) Environment() Environment {
 }
 
 func (run *Run) MayServe() bool {
-	return !run.installPending || run.startID != "" && run.startID == run.pendingStartID
+	if !run.installPending {
+		return true
+	}
+	return run.startID != "" && run.startID == run.pendingStartID && installerAlive(run.dir)
 }
 
 func (run *Run) Report(phase Phase, reason Reason) {

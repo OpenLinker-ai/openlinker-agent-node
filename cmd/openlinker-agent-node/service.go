@@ -130,26 +130,42 @@ func serviceSignals() (chan os.Signal, func()) {
 	return signals, func() { signal.Stop(signals) }
 }
 
+type serviceStartup struct {
+	signals  func() (chan os.Signal, func())
+	openHost func() (*servicehost.Host, error)
+}
+
+func (startup serviceStartup) run(name string, stderr io.Writer) error {
+	signals, stop := startup.signals()
+	defer stop()
+	host, err := startup.openHost()
+	if err != nil {
+		return err
+	}
+	return serviceRunInstalled(host, name, log.New(stderr, "", log.LstdFlags), signals)
+}
+
+func openServiceHost() (*servicehost.Host, error) {
+	host, err := servicehost.New()
+	if err != nil {
+		return nil, err
+	}
+	configureServiceHost(host)
+	return host, nil
+}
+
 func serviceMain(args []string, stdout, stderr io.Writer) error {
 	parsed, err := parseServiceArguments(args)
 	if err != nil {
 		return err
 	}
 	if parsed.command == "run" {
-		signals, stop := serviceSignals()
-		defer stop()
-		host, err := servicehost.New()
-		if err != nil {
-			return err
-		}
-		configureServiceHost(host)
-		return serviceRunInstalled(host, parsed.name, log.New(stderr, "", log.LstdFlags), signals)
+		return serviceStartup{signals: serviceSignals, openHost: openServiceHost}.run(parsed.name, stderr)
 	}
-	host, err := servicehost.New()
+	host, err := openServiceHost()
 	if err != nil {
 		return err
 	}
-	configureServiceHost(host)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return serviceCommand(ctx, args, stdout, stderr, host)
@@ -320,7 +336,7 @@ func serviceRunInstalled(host *servicehost.Host, name string, logger *log.Logger
 	run.Report(servicehost.PhaseStarting, servicehost.ReasonNone)
 	node, err := agentnode.NewFromEnv()
 	if err != nil {
-		return fail(servicehost.ReasonConfigurationInvalid, fmt.Errorf("openlinker agent node config: %v", err))
+		return fail(servicehost.ReasonConfigurationInvalid, fmt.Errorf("openlinker agent node: the configuration in %s is invalid. Configured values are not written to this log; to see the full message, run --check-config against that file in a terminal (see \"See the full configuration error\" in docs/background-service.md)", host.EnvPath(name)))
 	}
 	if err := servicehost.RequireAbsoluteDataDir(agentnode.DataDirEnvironment, node.DataDir); err != nil {
 		return fail(servicehost.ReasonDataDirNotAbsolute, err)

@@ -4,7 +4,6 @@ package servicehost
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -175,36 +174,35 @@ func (manager *systemdManager) State(ctx context.Context, name string) (UnitStat
 		}
 	}
 	load, active, sub := properties["LoadState"], properties["ActiveState"], properties["SubState"]
-	if load == "" {
-		return UnitState{}, errors.New("systemctl --user show did not report a load state")
+	if load != "loaded" && load != "not-found" {
+		return UnitState{}, fmt.Errorf("systemctl --user show reported the load state %q, which does not tell whether the service runs", load)
 	}
-	state := UnitState{Detail: active}
-	switch active {
-	case "active":
-		state.Active = true
-		if sub != "" {
-			state.Detail = sub
-		}
-	case "activating", "deactivating", "reloading", "maintenance", "refreshing":
-		state.Active = true
-		if sub != "" && sub != active {
-			state.Detail = active + " (" + sub + ")"
-		}
-	case "inactive", "failed":
-		if sub != "" && sub != active {
-			state.Detail = active + " (" + sub + ")"
-		}
-	default:
-		return UnitState{}, fmt.Errorf("systemctl --user show reported an unknown active state %q", active)
+	state := UnitState{Job: JobUnsettled, Detail: active}
+	if sub != "" && sub != active {
+		state.Detail = active + " (" + sub + ")"
 	}
-	if load == "not-found" && !state.Active {
-		return UnitState{Detail: "not loaded"}, nil
-	}
-	if pid, err := strconv.Atoi(properties["MainPID"]); err == nil && pid > 0 {
+	pid, pidErr := strconv.Atoi(properties["MainPID"])
+	if pidErr == nil && pid > 0 {
 		state.PID = pid
 	}
 	if outcome := properties["Result"]; outcome != "" && outcome != "success" {
 		state.LastExit = outcome + " (status " + properties["ExecMainStatus"] + ")"
+	}
+	switch active {
+	case "active":
+		if sub == "running" && state.PID > 0 {
+			state.Job, state.Detail = JobRunning, sub
+		}
+	case "inactive", "failed":
+		if pidErr == nil && pid == 0 {
+			state.Job = JobStopped
+			if load == "not-found" {
+				return UnitState{Job: JobStopped, Detail: "not loaded"}, nil
+			}
+		}
+	case "activating", "deactivating", "reloading", "maintenance", "refreshing":
+	default:
+		return UnitState{}, fmt.Errorf("systemctl --user show reported an unknown active state %q", active)
 	}
 	return state, nil
 }

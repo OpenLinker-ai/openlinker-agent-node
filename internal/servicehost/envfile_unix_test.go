@@ -82,3 +82,31 @@ func TestManagedEnvironmentFilesMustBeRegularFilesAndNeverBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallEnvFileDoesNotBlockOnNamedPipe(t *testing.T) {
+	fixture := newTestHost(t)
+	path := filepath.Join(fixture.root, "input.env")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := promptly(t, "install env file named pipe", func() error {
+		_, err := fixture.Install(context.Background(), InstallOptions{Name: "alpha", EnvFile: path})
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "env file") {
+		t.Fatalf("named pipe env file error = %v", err)
+	}
+}
+
+func TestInstallAcceptsARegularEnvFileSymlink(t *testing.T) {
+	fixture := newTestHost(t)
+	fixture.reportOnStart(PhaseStarting, PhaseLocked, PhaseReady)
+	target := fixture.envFile(t, testDataDirKey+"="+fixture.dataDir("alpha"))
+	alias := filepath.Join(fixture.root, "alias.env")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.Install(context.Background(), InstallOptions{Name: "alpha", EnvFile: alias}); err != nil {
+		t.Fatal(err)
+	}
+}

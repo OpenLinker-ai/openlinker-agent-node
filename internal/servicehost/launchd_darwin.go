@@ -141,7 +141,7 @@ func (manager *launchdManager) Start(ctx context.Context, name string) error {
 }
 
 func launchdServiceNotFound(result CommandResult) bool {
-	return result.ExitCode == launchdNotFound || strings.Contains(result.Output, "Could not find service")
+	return result.ExitCode == launchdNotFound || (result.ExitCode != 0 && strings.Contains(result.Output, "Could not find service"))
 }
 
 func (manager *launchdManager) Stop(ctx context.Context, name string) error {
@@ -154,7 +154,7 @@ func (manager *launchdManager) Stop(ctx context.Context, name string) error {
 		return nil
 	}
 	state, stateErr := manager.State(ctx, name)
-	if stateErr == nil && !state.Active {
+	if stateErr == nil && state.Job == JobStopped {
 		return nil
 	}
 	return commandFailure(result, "launchctl bootout")
@@ -181,12 +181,12 @@ func (manager *launchdManager) State(ctx context.Context, name string) (UnitStat
 		return UnitState{}, err
 	}
 	if launchdServiceNotFound(result) {
-		return UnitState{Detail: "not loaded"}, nil
+		return UnitState{Job: JobStopped, Detail: "not loaded"}, nil
 	}
 	if result.ExitCode != 0 {
 		return UnitState{}, commandFailure(result, "launchctl print")
 	}
-	state := UnitState{Active: true, Detail: "loaded"}
+	state := UnitState{Job: JobUnsettled, Detail: "loaded"}
 	exitCode, signal := "", ""
 	for _, line := range strings.Split(result.Output, "\n") {
 		if !strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "\t\t") {
@@ -198,7 +198,9 @@ func (manager *launchdManager) State(ctx context.Context, name string) (UnitStat
 		}
 		switch key {
 		case "state":
-			state.Detail = value
+			if value != "" {
+				state.Detail = value
+			}
 		case "pid":
 			if pid, err := strconv.Atoi(value); err == nil && pid > 0 {
 				state.PID = pid
@@ -213,6 +215,9 @@ func (manager *launchdManager) State(ctx context.Context, name string) (UnitStat
 		state.LastExit = "signal " + signal
 	} else if _, err := strconv.Atoi(exitCode); err == nil {
 		state.LastExit = "exit code " + exitCode
+	}
+	if state.Detail == "running" && state.PID > 0 {
+		state.Job = JobRunning
 	}
 	return state, nil
 }

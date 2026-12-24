@@ -7,7 +7,10 @@ import (
 	"syscall"
 )
 
-const openNoFollow = syscall.O_NOFOLLOW
+const (
+	openNoFollow = syscall.O_NOFOLLOW
+	openNonBlock = syscall.O_NONBLOCK
+)
 
 func ProcessAlive(pid int) bool {
 	if pid <= 0 {

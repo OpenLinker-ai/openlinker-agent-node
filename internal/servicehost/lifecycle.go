@@ -88,12 +88,10 @@ func (host *Host) Uninstall(ctx context.Context, options UninstallOptions) (Unin
 	defer release()
 	name := options.Name
 	report := UninstallReport{Name: name, EnvPath: host.EnvPath(name)}
-	if found.unit {
-		if err := host.stopAndRemove(ctx, name); err != nil {
-			return report, err
-		}
-		report.UnitRemoved = true
+	if err := host.stopAndRemove(ctx, name); err != nil {
+		return report, err
 	}
+	report.UnitRemoved = found.unit
 	if !found.dir {
 		return report, nil
 	}
@@ -102,6 +100,7 @@ func (host *Host) Uninstall(ctx context.Context, options UninstallOptions) (Unin
 	if err := os.Remove(filepath.Join(dir, pendingInstallName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return report, err
 	}
+	_ = os.Remove(filepath.Join(dir, installLockName))
 	if !options.PurgeEnv {
 		return report, nil
 	}
@@ -167,16 +166,18 @@ func (host *Host) Status(ctx context.Context, name string) (Status, error) {
 	if reported && latest.Phase == PhaseExited {
 		status.Phase, status.LastExitReason = string(latest.Phase), latest.Reason.Description()
 	}
-	if found.unit {
-		state, err := host.Manager.State(ctx, name)
-		if err != nil {
-			status.State = "unknown: " + err.Error()
-		} else {
-			status.Active, status.PID, status.State, status.LastExit = state.Active, state.PID, state.Detail, state.LastExit
-			if reported && state.PID > 0 && latest.PID == state.PID {
-				status.Phase = string(latest.Phase)
-				status.Connected = latest.Phase == PhaseReady && state.Active && !status.Incomplete
-			}
+	state, err := host.Manager.State(ctx, name)
+	switch {
+	case err != nil:
+		status.State = "unknown: " + err.Error()
+	case found.unit || state.Job != JobStopped:
+		status.Active, status.PID, status.State, status.LastExit = state.Job != JobStopped, state.PID, state.description(), state.LastExit
+		if !found.unit {
+			status.State += ", although the unit file is missing"
+		}
+		if reported && state.PID > 0 && latest.PID == state.PID {
+			status.Phase = string(latest.Phase)
+			status.Connected = latest.Phase == PhaseReady && state.Job == JobRunning && !status.Incomplete
 		}
 	}
 	if status.Incomplete {

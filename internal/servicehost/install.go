@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/appfiles"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 )
 
@@ -29,12 +30,19 @@ type InstallReport struct {
 }
 
 func readEnvironmentFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("env file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("env file: not a regular file")
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|openNonBlock, 0)
 	if err != nil {
 		return nil, fmt.Errorf("env file: %w", err)
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	info, err = file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("env file: %w", err)
 	}
@@ -49,51 +57,70 @@ func readEnvironmentFile(path string) ([]byte, error) {
 }
 
 type resolvedPath struct {
-	existing string
+	existing os.FileInfo
 	missing  []string
+}
+
+func existingPrefix(path string) (prefix string, info os.FileInfo, rest []string, err error) {
+	separator := string(filepath.Separator)
+	parts := strings.Split(path, separator)
+	for count := len(parts); count > 0; count-- {
+		prefix = strings.Join(parts[:count], separator)
+		if prefix == "" {
+			prefix = separator
+		}
+		info, err = os.Stat(prefix)
+		if err == nil {
+			return prefix, info, parts[count:], nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", nil, nil, fmt.Errorf("inspect %s: %w", prefix, err)
+		}
+	}
+	return "", nil, nil, fmt.Errorf("inspect %s: no existing directory", path)
 }
 
 func resolvePath(path string) (resolvedPath, error) {
 	separator := string(filepath.Separator)
-	remaining := strings.Split(filepath.Clean(path), separator)
-	resolved := resolvedPath{existing: separator}
-	for links := 0; len(remaining) > 0; {
-		part := remaining[0]
-		remaining = remaining[1:]
-		if part == "" || part == "." {
-			continue
-		}
-		if len(resolved.missing) > 0 {
-			resolved.missing = append(resolved.missing, part)
-			continue
-		}
-		if part == ".." {
-			resolved.existing = filepath.Dir(resolved.existing)
-			continue
-		}
-		candidate := filepath.Join(resolved.existing, part)
-		info, err := os.Lstat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			resolved.missing = append(resolved.missing, part)
-			continue
-		}
+	path = filepath.Clean(path)
+	for links := 0; links <= maximumSymlinks; links++ {
+		prefix, info, rest, err := existingPrefix(path)
 		if err != nil {
-			return resolvedPath{}, fmt.Errorf("inspect %s: %w", candidate, err)
+			return resolvedPath{}, err
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			resolved.existing = candidate
+		missing := make([]string, 0, len(rest))
+		for _, part := range rest {
+			switch part {
+			case "", ".":
+			case "..":
+				return resolvedPath{}, fmt.Errorf("%s climbs out of a directory that does not exist yet", path)
+			default:
+				missing = append(missing, part)
+			}
+		}
+		if len(missing) == 0 {
+			return resolvedPath{existing: info}, nil
+		}
+		link := prefix + separator + missing[0]
+		entry, err := os.Lstat(link)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return resolvedPath{existing: info, missing: missing}, nil
+		case err != nil:
+			return resolvedPath{}, fmt.Errorf("inspect %s: %w", link, err)
+		case entry.Mode()&os.ModeSymlink == 0:
 			continue
 		}
-		target, err := os.Readlink(candidate)
-		if links++; err != nil || links > maximumSymlinks {
-			return resolvedPath{}, fmt.Errorf("resolve %s: too many or unreadable symbolic links", candidate)
+		target, err := os.Readlink(link)
+		if err != nil || target == "" {
+			return resolvedPath{}, fmt.Errorf("resolve %s: unreadable symbolic link", link)
 		}
-		if filepath.IsAbs(target) {
-			resolved.existing = separator
+		if !filepath.IsAbs(target) {
+			target = prefix + separator + target
 		}
-		remaining = append(strings.Split(filepath.Clean(target), separator), remaining...)
+		path = strings.Join(append([]string{target}, missing[1:]...), separator)
 	}
-	return resolved, nil
+	return resolvedPath{}, fmt.Errorf("resolve %s: too many symbolic links", path)
 }
 
 func sameDirectory(first, second string) (bool, error) {
@@ -113,15 +140,7 @@ func sameDirectory(first, second string) (bool, error) {
 			return false, nil
 		}
 	}
-	leftInfo, err := os.Stat(left.existing)
-	if err != nil {
-		return false, fmt.Errorf("inspect %s: %w", left.existing, err)
-	}
-	rightInfo, err := os.Stat(right.existing)
-	if err != nil {
-		return false, fmt.Errorf("inspect %s: %w", right.existing, err)
-	}
-	return os.SameFile(leftInfo, rightInfo), nil
+	return os.SameFile(left.existing, right.existing), nil
 }
 
 func (host *Host) rejectSharedDataDir(name, dataDir string) error {
@@ -140,7 +159,7 @@ func (host *Host) rejectSharedDataDir(name, dataDir string) error {
 		if !installed {
 			continue
 		}
-		raw, err := os.ReadFile(host.EnvPath(other))
+		raw, err := readManagedFile(host.EnvPath(other), maximumEnvironmentBytes)
 		if err != nil {
 			return fmt.Errorf("the configuration of installed service %q cannot be read, so its data directory cannot be compared: %w", other, err)
 		}
@@ -315,6 +334,11 @@ func (host *Host) installLocked(ctx context.Context, name string, raw []byte, en
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return InstallReport{}, err
 	}
+	releaseInstall, err := host.lockInstall(name)
+	if err != nil {
+		return InstallReport{}, err
+	}
+	defer releaseInstall()
 	if err := host.write(report.EnvPath, raw); err != nil {
 		return InstallReport{}, fmt.Errorf("write %s: %w", EnvFileName, err)
 	}
@@ -354,6 +378,21 @@ func (host *Host) installLocked(ctx context.Context, name string, raw []byte, en
 	return report, nil
 }
 
+func (host *Host) lockInstall(name string) (func(), error) {
+	path := filepath.Join(host.ServiceDir(name), installLockName)
+	lock, err := appfiles.AcquireLock(path)
+	if errors.Is(err, appfiles.ErrLockBusy) {
+		return nil, fmt.Errorf("%w: the install lock of service %q is held", ErrBusy, name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: the install lock of service %q is not usable", ErrUnsafePath, name)
+	}
+	return func() {
+		_ = os.Remove(path)
+		_ = lock.Release()
+	}, nil
+}
+
 func incompleteError(name string) error {
 	return fmt.Errorf("%w: %q; run \"openlinker-agent-node service uninstall --name %s\" and install again", ErrInstallIncomplete, name, name)
 }
@@ -371,10 +410,10 @@ func (host *Host) observeManager(ctx context.Context, name string, reporter mark
 	switch {
 	case err != nil:
 		return confirmationPending, "it could not be asked: " + err.Error()
-	case !state.Active:
-		return confirmationPending, "it reports the service as " + state.Detail
+	case state.Job != JobRunning:
+		return confirmationPending, "it reports the service as " + state.description()
 	case state.PID <= 0:
-		return confirmationPending, "it reports no process (" + state.Detail + ")"
+		return confirmationPending, "it reports no process (" + state.description() + ")"
 	case state.PID != reporter.PID:
 		return confirmationForeign, fmt.Sprintf("another process (pid %d) answered for this start while the service manager runs pid %d", reporter.PID, state.PID)
 	}
