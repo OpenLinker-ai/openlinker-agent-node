@@ -1,4 +1,45 @@
-# Native isolation follow-up status — host-auth candidate
+# Native isolation follow-ups
+
+## Status on 2026-12-22
+
+Done in source, with tests on macOS and Linux:
+
+- limits for single files, disk, memory, processes and free disk space, and cleanup of old
+  conversations. On macOS and for Codex and Claude these are measured and then enforced by
+  stopping the task; they are not kernel quotas;
+- no process of a task survives it, including detached background processes and commands
+  that were just starting when the task was canceled;
+- the next start of a Node that was killed ends the client that it left behind;
+- startup runs a command in the real tool sandbox instead of only looking at the
+  configuration;
+- the ACP adapter keeps the real model key outside the sandbox. This is the design of the
+  section "keep real provider credentials outside the sandbox" below, for ACP agents only.
+  Codex and Claude still keep the key or login in the trusted client.
+
+Still open:
+
+- **Codex on macOS lets commands read the environment of other programs of the account.**
+  No Codex version up to 0.179.0 prevents it. Node hides its own environment. The complete
+  answer is a change in Codex, or one macOS account per Node.
+- **The Plugin Host has the same exposure on macOS.** It uses the same leaves and can call
+  `providerprocess.HideEnvironment` at startup. That change belongs to the Plugin repository.
+- **The old SRT runner does not start with bubblewrap 0.12** (Debian 13): it cannot mount
+  over `/bin`, which is a symbolic link there. Node no longer uses this runner. It stays only
+  for the deprecated public API, see "Current candidate" below.
+- **Codex and Claude Code keep the text of deleted conversations** in the login directory of
+  the operator. Removing it needs the client: Codex 0.179.0 offers `thread/delete`; for Claude
+  Code Node would have to delete the project directory of that session.
+- **If Node itself is killed, the temporary directory of a running task stays behind**
+  (`olns-…` under `/tmp` or `SESSION_TEMP_ROOT`, readable only by the account of the Node).
+  Systems usually clear `/tmp` by themselves. Under `SESSION_TEMP_ROOT` remove it while no
+  Node uses that directory.
+- Page-managed skill packages for ACP agents. Core accepts them only for Codex and Claude.
+- Account-wide protection of a shared login, real account refresh and live model tests, as
+  described below.
+
+The sections below were written before this work and are kept as history.
+
+## Host-auth candidate
 
 The new Node candidate uses the installed official client's own authentication
 and tool sandbox, not the historical whole-client SRT/key-broker proposal below.
@@ -216,7 +257,8 @@ implemented in the gateway change.
 ## P2: enforce per-session resource limits
 
 `SESSION_TEMP_ROOT` permits an administrator-selected quota-backed storage
-location and fixes the client's actual TMPDIR. It does not add quotas.
+location and fixes the client's actual TMPDIR; Claude Code on macOS needs a very short path
+for that (see the [guide](native-session-isolation.md#setup)). It does not add quotas.
 Persistent and temporary storage can still exhaust their filesystem (or memory
 when tmpfs-backed). A shared mount limit cannot prevent one session starving its
 neighbors, and cancellation/timeouts are not a byte/inode limit.

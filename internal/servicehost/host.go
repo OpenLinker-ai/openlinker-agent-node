@@ -145,8 +145,12 @@ func (host *Host) productRoot() string {
 	return filepath.Join(host.ConfigDir, productDirectory)
 }
 
+func ServicesRoot(configDir string) string {
+	return filepath.Join(configDir, productDirectory, servicesDirectory)
+}
+
 func (host *Host) servicesRoot() string {
-	return filepath.Join(host.productRoot(), servicesDirectory)
+	return ServicesRoot(host.ConfigDir)
 }
 
 func (host *Host) ServiceDir(name string) string {

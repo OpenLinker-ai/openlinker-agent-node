@@ -31,9 +31,10 @@ func TestRuntimeCredentialPrepareBinaryPreservesIdentityWithoutProviderStartup(t
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build independent Node: %v\n%s", err, out)
 	}
-	execute := func(args []string) ([]byte, bool) {
+	execute := func(args []string, extra ...string) ([]byte, bool) {
 		command := exec.CommandContext(ctx, binary, args...)
 		command.Env = append(os.Environ(), "OPENLINKER_NODE_ID=11111111-1111-4111-8111-111111111111", "OPENLINKER_AGENT_ID=22222222-2222-4222-8222-222222222222", "OPENLINKER_URL="+server.URL, "OPENLINKER_AGENT_NODE_ADAPTER=invalid-must-not-initialize", "OPENLINKER_AGENT_NODE_CAPACITY=invalid-must-not-parse")
+		command.Env = append(command.Env, extra...)
 		out, err := command.CombinedOutput()
 		return out, err != nil
 	}
@@ -54,6 +55,21 @@ func TestRuntimeCredentialPrepareBinaryPreservesIdentityWithoutProviderStartup(t
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "runtime-credential.json")); !os.IsNotExist(err) {
 		t.Fatal("wrong Node wrote credentials")
+	}
+	tokenFile := filepath.Join(t.TempDir(), "agent-token")
+	if err := os.WriteFile(tokenFile, []byte("synthetic-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, failed := execute(args, "OPENLINKER_AGENT_TOKEN=synthetic-other-token", "OPENLINKER_AGENT_TOKEN_FILE="+tokenFile); !failed || !strings.Contains(string(out), "mutually exclusive") || strings.Contains(string(out), "synthetic-") {
+		t.Fatalf("two token sources accepted: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "runtime-credential.json")); !os.IsNotExist(err) {
+		t.Fatal("conflicting token sources wrote credentials")
+	}
+	if runtime.GOOS != "windows" {
+		if out, failed := execute(args, "OPENLINKER_AGENT_TOKEN=", "OPENLINKER_AGENT_TOKEN_FILE="+tokenFile); failed {
+			t.Fatalf("a private token file was refused: %s", out)
+		}
 	}
 	var prepared openlinker.PreparedRuntimeCredential
 	out, failed := execute(args)

@@ -15,7 +15,7 @@ import (
 
 func loadRequest(t *testing.T, commands ...string) Request {
 	t.Helper()
-	payload, err := json.Marshal(Contents{Name: "review", Providers: []string{"codex"}, RequiredCommands: commands, Files: map[string]string{"SKILL.md": "ORIGINAL-INSTRUCTION", "refs/input.txt": "original data"}})
+	payload, err := json.Marshal(Contents{Name: "review", Providers: []string{"codex"}, RequiredCommands: commands, Files: map[string]string{"SKILL.md": "ORIGINAL-INSTRUCTION", "refs/input.txt": "original data", "refs/empty.txt": ""}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,8 +23,15 @@ func loadRequest(t *testing.T, commands ...string) Request {
 	return Request{AgentID: "55555555-5555-4555-8555-555555555555", Trusted: true, Emit: func(string, any) error { return nil }, Snapshot: Snapshot{Schema: 1, Bundles: []Version{{BindingID: "11111111-1111-4111-8111-111111111111", PackageID: "22222222-2222-4222-8222-222222222222", VersionID: "33333333-3333-4333-8333-333333333333", Payload: string(payload), Digest: hex.EncodeToString(digest[:])}}}}
 }
 
+func isolatedRequest(t *testing.T, repair func() error) Request {
+	t.Helper()
+	request := loadRequest(t)
+	request.WithoutGit, request.Repair = true, repair
+	return request
+}
+
 func TestDamagedPrivateCacheRecoversAndReusesVerifiedCopy(t *testing.T) {
-	for _, mode := range []string{"changed-file", "version-symlink", "agent-parent-symlink"} {
+	for _, mode := range []string{"changed-file", "changed-bytes", "version-symlink", "agent-parent-symlink"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			workspace := t.TempDir()
@@ -35,11 +42,12 @@ func TestDamagedPrivateCacheRecoversAndReusesVerifiedCopy(t *testing.T) {
 			}
 			original := first.Packages[0].Directory
 			outside := t.TempDir()
-			if mode == "changed-file" {
+			tampered := map[string]string{"changed-file": "TAMPERED", "changed-bytes": "TAMPERED-INSTRUCTION"}[mode]
+			if tampered != "" {
 				if err := os.Chmod(filepath.Join(original, "SKILL.md"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(original, "SKILL.md"), []byte("TAMPERED"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(original, "SKILL.md"), []byte(tampered), 0600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -72,9 +80,9 @@ func TestDamagedPrivateCacheRecoversAndReusesVerifiedCopy(t *testing.T) {
 			if err != nil || string(data) != "ORIGINAL-INSTRUCTION" {
 				t.Fatal("did not recover pinned contents", err)
 			}
-			if mode == "changed-file" {
+			if tampered != "" {
 				data, _ := os.ReadFile(filepath.Join(original, "SKILL.md"))
-				if string(data) != "TAMPERED" {
+				if string(data) != tampered {
 					t.Fatal("overwrote damaged tree")
 				}
 			}

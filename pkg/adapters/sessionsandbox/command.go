@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/appfiles"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providerprocess"
 )
 
@@ -37,7 +36,7 @@ func resolveRuntime(bin string) (string, error) {
 }
 
 func (s *Session) settings(bin string) (map[string]any, error) {
-	read := []string{s.data, s.temp, bin}
+	read := []string{s.data, s.Temp(), bin}
 	if runtime.GOOS == "linux" {
 		arch := runtime.GOARCH
 		if arch == "amd64" {
@@ -83,7 +82,7 @@ func (s *Session) settings(bin string) (map[string]any, error) {
 		domains = append(domains, strings.TrimSuffix(d, ":443")+":443")
 	}
 	return map[string]any{
-		"filesystem": map[string]any{"denyRead": []string{"/"}, "allowRead": read, "allowWrite": []string{s.data, s.temp}, "denyWrite": []string{"/tmp/claude", "/private/tmp/claude", "/dev/tty", "/dev/dtracehelper", "/dev/autofs_nowait"}},
+		"filesystem": map[string]any{"denyRead": []string{"/"}, "allowRead": read, "allowWrite": []string{s.data, s.Temp()}, "denyWrite": []string{"/tmp/claude", "/private/tmp/claude", "/dev/tty", "/dev/dtracehelper", "/dev/autofs_nowait"}},
 		"network": map[string]any{"allowedDomains": domains, "deniedDomains": []string{}, "strictAllowlist": true, "allowLocalBinding": false, "allowAllUnixSockets": false, "allowUnixSockets": []string{},
 			"deniedResolvedAddresses": []string{
 				"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10",
@@ -120,14 +119,14 @@ func (s *Session) Command(ctx context.Context, bin string, args, environment []s
 	if err != nil {
 		return nil, err
 	}
-	if err := appfiles.WritePrivateJSON(s.policy, settings); err != nil {
-		return nil, errors.New("cannot write native sandbox policy")
+	if err := s.writeJSON(filepath.Base(s.policy), settings); err != nil {
+		return nil, s.failed("cannot write native sandbox policy")
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
 		return nil, errors.New("native sandbox runtime requires Node.js 20.11 or newer")
 	}
-	argv := []string{filepath.Join(s.control, "runner.mjs"), s.runtimeBin, s.policy, p}
+	argv := []string{s.path(runnerName), s.runtimeBin, s.policy, p}
 	argv = append(argv, args...)
 	command := exec.CommandContext(ctx, node, argv...)
 	command.Dir = s.Workspace()

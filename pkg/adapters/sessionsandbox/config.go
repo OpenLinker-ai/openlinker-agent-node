@@ -12,9 +12,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const RuntimeVersion = "0.0.76"
+
+const Feature = "session_isolation.v1"
 
 // Config is experimental and opt-in. Existing native workspaces and personal client histories
 // are never imported. Namespace must identify the trusted Core installation.
@@ -22,13 +25,17 @@ type Config struct {
 	Mode, Root, Namespace, RuntimeBin string
 	TempRoot                          string
 	ReadPaths, AllowedDomains         []string
+	PrivatePaths                      []string
+	Limits                            Limits
+	Retention                         time.Duration
+	DataDir                           string
 }
 
 func (c Config) Enabled() bool { return c.Mode == "native" }
 
 func (c Config) Validate() error {
 	if c.Mode == "" || c.Mode == "off" {
-		if c.Root != "" || c.TempRoot != "" || c.RuntimeBin != "" || len(c.ReadPaths)+len(c.AllowedDomains) != 0 {
+		if c.Root != "" || c.TempRoot != "" || c.RuntimeBin != "" || len(c.ReadPaths)+len(c.PrivatePaths)+len(c.AllowedDomains) != 0 || c.Limits != (Limits{}) || c.Retention != 0 {
 			return errors.New("session options require SESSION_ISOLATION=native")
 		}
 		return nil
@@ -48,12 +55,23 @@ func (c Config) Validate() error {
 	if !safePath(c.Root) || filepath.Clean(c.Root) == "/" || strings.TrimSpace(c.Namespace) == "" {
 		return errors.New("native isolation requires an absolute private SESSION_ROOT and stable Core namespace")
 	}
+	if err := c.Limits.validate(); err != nil {
+		return err
+	}
+	if c.Retention < 0 {
+		return errors.New("SESSION_RETENTION_DAYS must not be negative")
+	}
 	if c.TempRoot != "" && (!safePath(c.TempRoot) || filepath.Clean(c.TempRoot) == "/") {
 		return errors.New("SESSION_TEMP_ROOT must be an absolute private directory")
 	}
 	for _, p := range c.ReadPaths {
 		if !safePath(p) {
 			return errors.New("SESSION_READ_PATHS must contain absolute paths without glob or control characters")
+		}
+	}
+	for _, p := range c.PrivatePaths {
+		if !filepath.IsAbs(p) {
+			return errors.New("private directories of the Node must be absolute")
 		}
 	}
 	for _, d := range c.AllowedDomains {

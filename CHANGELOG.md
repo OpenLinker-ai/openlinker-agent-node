@@ -7,6 +7,103 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 
 ## Unreleased
 
+- New `acp` adapter: connect Gemini CLI, or another agent that speaks the Agent Client
+  Protocol, with `OPENLINKER_AGENT_NODE_ADAPTER=acp`. The whole agent runs in Node's own
+  sandbox (macOS Seatbelt, Linux bubblewrap) and reaches only a model gateway with a key
+  that is valid for one task; the real key stays in Node. Other agents are described in a
+  JSON file. Rules, settings and limits: `docs/agent-adapter-standard.md`. New public
+  leaves: `acprpc`, `acpagent`, `acpturn` and `agentsandbox`. Skill packages selected on
+  the Agent page are not supported for these agents yet. With `SESSION_ISOLATION=off` Node
+  says no whenever the agent asks to use a tool, including tools selected on the Agent page,
+  until you set `ACP_PERMISSION=allow`. This is not a sandbox: tools that the agent uses
+  without asking still run.
+- Session isolation is stricter:
+  - Codex on macOS no longer shares `/private/tmp` and `/private/var/tmp` between tasks.
+  - All processes of a task are stopped when it ends, including background processes that
+    detached themselves from the client and commands that the client was just starting when
+    the task was canceled. Before, such a command could go on: with Claude Code 2.1.323 on
+    Linux after most cancellations. The next task of that conversation waits for this.
+  - After a Node was killed, its next start first ends the client that it left behind.
+    Claude Code otherwise goes on by itself, with more model requests and commands. Earlier
+    versions left no trace of their clients, so end remaining ones once before you upgrade.
+  - Startup stops when Node cannot recognize the programs in the sandbox of the client, for
+    example because Linux hides them (`hidepid`, `ProtectProc=`).
+  - Startup runs a command in the real tool sandbox and refuses to start if it can reach
+    another conversation, credentials, shared temporary files, ports of this computer or
+    other programs, or can leave a process behind. It repeats the check when the installed
+    client changes.
+  - Claude Code on macOS keeps the temporary files of all tasks in one shared directory when
+    the path of the task's own directory is too long. Node's directories now always have the
+    same short length, and startup refuses a `SESSION_TEMP_ROOT` that is too long for Claude
+    Code: on macOS at most 19 bytes for a three-digit user ID.
+  - `SESSION_READ_PATHS` can no longer open a whole shared temporary directory such as
+    `/tmp` to commands; list the subdirectory that they need. It can also not open the data
+    directory of the Node, which holds the orders of every buyer, its key files, or the
+    directories in which `service install` keeps `service.env`.
+  - Commands of Codex can always read `/etc` and some other system directories, on Linux all
+    of `/usr`. Startup stops when the platform token file, the mTLS key or the data directory
+    of the Node is in a system directory that commands can read. Before, a buyer could read
+    them there. Move them, for example into the home directory of the Node user.
+  - Tasks have limits for single files, disk, memory, processes and free disk space. With the
+    defaults, a Node whose disk has less than 1 GB free ends every task until there is room
+    again. Defaults and settings: `docs/native-session-isolation.md`. Set a limit to `0` to
+    turn it off.
+  - Conversations unused for 30 days are deleted. Each one keeps the retention time of the
+    Node that used it last, so Nodes with different settings can share a session directory.
+    Conversations from earlier versions are kept until they are used again, and so are those
+    whose record was damaged or edited; the guide shows how to find them. Codex and Claude
+    Code keep their own record of the text.
+  - Isolated Nodes register the capability `session_isolation.v1`. Core refuses a registered
+    Node whose capabilities changed, so upgrading needs a controlled upgrade with
+    `target_features` or a new registration. `--check-config` prints the list as
+    `runtime_features`, and Node names it when Core refuses the connection.
+  - Whatever a command did to the permissions or to the skill and attachment directories of
+    its workspace, the next task of that conversation works again.
+- **Action needed:** native isolation now needs Claude Code 2.1.323, and Codex 0.156.0 on
+  macOS. Older versions leave gaps that only the client can close. Linux keeps Codex 0.153.0.
+- **Security, Claude Code on Linux:** a command could leave a Git repository in its workspace
+  whose configuration names programs. In the next task of that conversation Git started them
+  outside of the sandbox, with the rights of the Node user. Two callers were affected: Node
+  itself, when skill packages are selected, and Claude Code up to 2.1.319 in every task. Node
+  no longer runs Git in the workspace of an isolated session. Upgrade both. Codex, and Claude
+  Code on macOS, do not let a command create such a repository there.
+- **Security, Codex on macOS:** commands in a task could read the environment of every other
+  program of the same macOS account, including the platform token of Agent Nodes. No Codex
+  version prevents this. Node now hides its own environment and passes a gateway key to
+  Codex without the environment. After every Node of that account is upgraded, replace the
+  platform tokens. Other programs of the account stay readable; run the Node under its own
+  macOS account. Node reports this as `codex_programs_visible_on_macos`.
+- Codex on macOS with isolation no longer receives `CODEX_API_KEY` or `OPENAI_API_KEY`. If
+  your own Codex configuration reads its key from one of them, startup stops and lists the
+  alternatives. `CODEX_BASE_URL` with `CODEX_API_KEY` works as before.
+- New `OPENLINKER_AGENT_TOKEN_FILE`: read the platform token from a private file (not on
+  Windows). Setting it together with `OPENLINKER_AGENT_TOKEN` is an error.
+- Codex, Claude and ACP agents report failures with the same codes, with and without
+  isolation: `PROVIDER_AUTH_FAILED`, `PROVIDER_USAGE_LIMITED`, `PROVIDER_UNREACHABLE`,
+  `PROVIDER_UNRESPONSIVE`, `PROVIDER_PROTOCOL_ERROR`, `PROVIDER_INCOMPLETE`,
+  `RESOURCE_LIMIT_EXCEEDED`, `RESOURCE_USAGE_UNAVAILABLE` and `SESSION_ISOLATION_UNVERIFIED`.
+  These cases ended with `AGENT_NODE_ERROR` before; timeouts and crashes still do. The Codex
+  `max_messages` stop is now `PROVIDER_INCOMPLETE` with unchanged text.
+- **Security:** the buyer of a failed Claude task saw the words of Claude Code unchanged,
+  including a key, the address of a private model service or the home directory of the seller
+  if Claude Code printed them. Errors of Node itself could show local paths for Codex as well.
+  Keys, logins inside of addresses, the address of the model service and the directories of
+  the seller are now replaced by `[key]`, `[model service]`, `~` and the like.
+- Codex on Linux: isolation works with Codex 0.179.0, which could not start before, and
+  commands can use `/dev/null`.
+- A Claude task that is canceled is no longer reported as a protocol error.
+- A disk that stalls while Node stores progress no longer makes a task fail. Before, an
+  answered Claude task could end with `exec: WaitDelay expired before I/O complete`, and a
+  Codex task whose command printed a lot with `Codex RPC notification queue exceeded`. A
+  canceled Codex task also stored all its waiting progress before it ended. Codex is now asked
+  to leave out the output of running commands, which Node never used, and up to 4096 of its
+  messages may wait instead of 128, with the same limit of 512 MB for all of them.
+- Without isolation and with session reuse, a Codex or Claude task that waited for an earlier
+  task of its conversation ignored cancellation and its time limit until that task ended. It
+  now ends at once.
+- When a Codex or Claude task was canceled just as the client ended, Node could signal another
+  program that had already been given the process ID of that client. It now uses the ID only
+  while the system still reserves it.
 - Add `openlinker-agent-node service install | run | status | restart | uninstall`
   for macOS (per-user LaunchAgent) and Linux (systemd user unit). `install` validates
   the env file with the `--check-config` rules, requires an absolute

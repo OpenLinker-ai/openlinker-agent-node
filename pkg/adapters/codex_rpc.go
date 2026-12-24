@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"time"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/codexrpc"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/codexturn"
@@ -28,6 +29,9 @@ func runCodexRPC(ctx context.Context, bin, workspace, sandbox, sessionID, prompt
 // The continuation turn sends text only; images stay in the thread history.
 func runCodexRPCTurn(ctx context.Context, bin, workspace, sandbox, sessionID, prompt string, images []string, persistent bool, config ProviderConfig, emit func(string, any) error) (threadID, final string, continued bool, err error) {
 	overrides := map[string]json.RawMessage{}
+	if config.codexGatewayKey != "" {
+		overrides["model_providers.openlinker_proxy.experimental_bearer_token"] = json.RawMessage(jsonString(config.codexGatewayKey))
+	}
 	var before func(context.Context, *codexrpc.Client) error
 	if config.toolPolicy != nil && runtime.GOOS == "linux" {
 		before = func(_ context.Context, _ *codexrpc.Client) error {
@@ -38,12 +42,15 @@ func runCodexRPCTurn(ctx context.Context, bin, workspace, sandbox, sessionID, pr
 	if config.CodexContinueOnMaxMessages {
 		continuation = codexMessageLimitContinuation
 	}
+	startLimit := time.Duration(0)
+	if config.sandbox != nil {
+		startLimit = codexStartLimit
+	}
 	threadID, final, err = codexturn.Run(ctx, codexturn.Config{
 		BeforeThread: before, ThreadConfig: overrides,
 		Prepare: func(processCtx context.Context) (codexturn.PreparedCommand, error) {
 			if config.sandbox != nil {
-				command := nativeHostCommand(processCtx, config, bin, codexAppServerArguments(config, workspace, sandbox))
-				return codexturn.PreparedCommand{Command: command, Workspace: workspace, TrackNativeDescendants: true}, nil
+				return isolatedCodex(processCtx, config, bin, workspace, sandbox)
 			}
 			return codexturn.PrepareNative(processCtx, codexturn.NativeCommand{
 				Bin: bin, Workspace: workspace, Env: config.Env, EnvAllowlist: config.EnvAllowlist,
@@ -52,12 +59,17 @@ func runCodexRPCTurn(ctx context.Context, bin, workspace, sandbox, sessionID, pr
 		},
 		UseConfiguredPermissions: config.toolPolicy != nil,
 		Sandbox:                  sandbox, SessionID: sessionID, Prompt: prompt, Persistent: persistent, LocalImages: images,
-		Model: config.Model, Approval: config.CodexApproval,
+		Model: config.Model, Approval: config.CodexApproval, StartLimit: startLimit,
 		Observer: providerstream.NewCodexObserver(emit, nil), Emit: emit,
 		MessageLimitContinuation:   continuation,
 		OnMessageLimitContinuation: func() { continued = true },
 	})
 	return threadID, final, continued, err
+}
+
+func isolatedCodex(ctx context.Context, config ProviderConfig, bin, workspace, sandbox string) (codexturn.PreparedCommand, error) {
+	command := nativeHostCommand(ctx, config, bin, codexAppServerArguments(config, workspace, sandbox))
+	return codexturn.PreparedCommand{Command: command, Workspace: workspace, TrackNativeDescendants: true, Started: sessionStarted(config)}, confirmSession(config)
 }
 
 func codexAppServerArguments(config ProviderConfig, workspace, sandbox string) []string {

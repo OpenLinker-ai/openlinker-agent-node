@@ -75,11 +75,21 @@ func (a *CodexAdapter) Preflight(ctx context.Context) error {
 	return a.native().Preflight(ctx)
 }
 
+func (a *CodexAdapter) IsolationLimitations() []string { return a.native().IsolationLimitations() }
+
 func (a *CodexAdapter) RuntimeFeatures() []string {
 	if a.MockResponse != "" {
 		return nil
 	}
 	return a.native().RuntimeFeatures()
+}
+
+func (a *CodexAdapter) StopLeftovers(ctx context.Context) (int, error) {
+	return a.native().StopLeftovers(ctx)
+}
+
+func (a *CodexAdapter) MaintainSessions(ctx context.Context) (sessionsandbox.MaintenanceReport, error) {
+	return a.native().MaintainSessions(ctx)
 }
 
 func (a *CodexAdapter) Run(ctx context.Context, input any, run RunContext) (any, error) {

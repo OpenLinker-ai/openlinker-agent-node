@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/codexturn"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
 type CodexProvider struct{ Config ProviderConfig }
+
+var codexStartLimit = 2 * time.Minute
 
 func (provider CodexProvider) Run(ctx context.Context, run RunContext) (resultValue openlinker.RuntimeResult, resultErr error) {
 	if run.Emit != nil {
@@ -22,6 +25,10 @@ func (provider CodexProvider) Run(ctx context.Context, run RunContext) (resultVa
 	config := provider.Config
 	if config.SessionIsolation.Enabled() {
 		config.Provider = "codex"
+	}
+	waited, checkErr := recheckChangedClient(ctx, config)
+	if checkErr != nil {
+		return unverifiedIsolation(ctx, checkErr)
 	}
 	config, closeSandbox, isolationErr := prepareIsolatedSession(ctx, config, run)
 	if isolationErr != nil {
@@ -46,7 +53,7 @@ func (provider CodexProvider) Run(ctx context.Context, run RunContext) (resultVa
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	requestCtx, cancel := context.WithTimeout(ctx, timeout-waited)
 	defer cancel()
 	// Images and files are fetched outside the provider sandbox, within the provider
 	// timeout, before the host-auth permit is held. Cleanup is deferred after
@@ -61,7 +68,7 @@ func (provider CodexProvider) Run(ctx context.Context, run RunContext) (resultVa
 	if imageFailure != nil {
 		return *imageFailure, nil
 	}
-	defer func() { resultErr = errors.Join(resultErr, images.Cleanup()) }()
+	defer func() { resultErr = errors.Join(resultErr, removeCodexImages(images, config)) }()
 	sandbox := strings.TrimSpace(config.Sandbox)
 	if sandbox == "" {
 		sandbox = "read-only"
@@ -71,59 +78,70 @@ func (provider CodexProvider) Run(ctx context.Context, run RunContext) (resultVa
 		return openlinker.RuntimeResult{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, releaseAuth()) }()
+	requestCtx, config, err = guardSession(requestCtx, config)
+	if err != nil {
+		return resourceOutcome(err, err)
+	}
+	defer func() { resultValue, resultErr = settleSession(requestCtx, config, resultValue, resultErr) }()
+	report, allReported := reportInBackground(requestCtx, run.Emit)
+	defer allReported()
 
 	sessionNamespace, sessionKey := providerSessionScope("codex", config, run)
-	sessionPath := sessionStorePath(config.SessionStore, "codex", workspace)
-	sessionID := ""
+	sessions := storedSessions(config, "codex", workspace)
+	var remembered providersession.Record
 	clientMode := "codex_rpc_v1:" + providerSessionClientMode(config) + skillPackageSessionMode(run)
-	clientModeGeneration := uint64(1)
 	if config.SessionReuse && sessionKey != "" {
 		if config.sandbox == nil {
-			unlock := lockSession(sessionNamespace, workspace, sessionKey)
+			unlock, err := lockSession(requestCtx, sessionNamespace, workspace, sessionKey)
+			if err != nil {
+				return openlinker.RuntimeResult{}, codexCanceledResult(err, nil, timeout)
+			}
 			defer unlock()
 		}
-		sessionID, clientModeGeneration, _ = loadSessionForClientMode(
-			sessionPath,
+		if remembered, _, err = loadSessionForClientMode(
+			sessions,
 			sessionNamespace,
 			workspace,
 			sessionKey,
 			clientMode,
-		)
+		); err != nil {
+			return openlinker.RuntimeResult{}, err
+		}
 	}
-	resumed := sessionID != ""
+	resumed := remembered.SessionID != ""
 	recovered := false
 	var observed, summary string
 	continued := false
 	for attempt := 0; attempt < 2; attempt++ {
 		var err error
-		observed, summary, continued, err = runCodexRPCTurn(requestCtx, bin, workspace, sandbox, sessionID,
-			buildCodexPrompt(redactCodexInlineImages(runWithSessionHistory(run, sessionPath, sessionNamespace, workspace, sessionKey, sessionID), config), config.WebSearch)+images.Instructions(),
-			images.Paths(), config.SessionReuse && sessionKey != "", config, run.Emit)
+		observed, summary, continued, err = runCodexRPCTurn(requestCtx, bin, workspace, sandbox, remembered.SessionID,
+			buildCodexPrompt(redactCodexInlineImages(runWithSessionHistory(run, remembered), config), config.WebSearch)+images.Instructions(),
+			images.Paths(), config.SessionReuse && sessionKey != "", config, report)
 		if requestCtx.Err() != nil {
 			return openlinker.RuntimeResult{}, codexCanceledResult(requestCtx.Err(), err, timeout)
 		}
 		if err == nil {
 			break
 		}
-		if codexRecoversMissingSession(sessionID, attempt, err) {
-			if err := deleteSessionID(sessionPath, sessionNamespace, workspace, sessionKey); err != nil {
+		if codexRecoversMissingSession(remembered.SessionID, attempt, err) {
+			if err := deleteSessionID(sessions, sessionNamespace, workspace, sessionKey); err != nil {
 				return openlinker.RuntimeResult{}, err
 			}
-			sessionID = ""
+			remembered.SessionID = ""
 			recovered = true
 			continue
 		}
 		if errors.Is(err, codexturn.ErrResponseMessageLimit) && config.SessionReuse && sessionKey != "" && observed != "" {
 			// Keep the already-executed tool context for an explicit next turn.
 			// Do not rotate the attachment or retry the failed request.
-			if saveErr := saveSessionForClientMode(sessionPath, sessionNamespace, workspace, sessionKey, observed, clientMode, clientModeGeneration, run); saveErr != nil {
+			if saveErr := saveSessionForClientMode(sessions, sessionNamespace, workspace, sessionKey, observed, clientMode, remembered.ClientModeGeneration, run); saveErr != nil {
 				return openlinker.RuntimeResult{}, errors.Join(err, sessionPersistenceError("Codex", saveErr))
 			}
 		}
-		return openlinker.RuntimeResult{}, fmt.Errorf("Codex failed: %w", err)
+		return codexFailure(err)
 	}
 	if config.SessionReuse && sessionKey != "" {
-		if err := saveSessionForClientMode(sessionPath, sessionNamespace, workspace, sessionKey, observed, clientMode, clientModeGeneration, run); err != nil {
+		if err := saveSessionForClientMode(sessions, sessionNamespace, workspace, sessionKey, observed, clientMode, remembered.ClientModeGeneration, run); err != nil {
 			return openlinker.RuntimeResult{}, sessionPersistenceError("Codex", err)
 		}
 	}
@@ -187,10 +205,12 @@ func codexLaunchConfiguration(config ProviderConfig, sandbox string) []string {
 			"-c", `model_provider="openlinker_proxy"`,
 			"-c", `model_providers.openlinker_proxy.name="OpenLinker-compatible provider"`,
 			"-c", fmt.Sprintf("model_providers.openlinker_proxy.base_url=%q", value),
-			"-c", `model_providers.openlinker_proxy.env_key="CODEX_API_KEY"`,
 			"-c", `model_providers.openlinker_proxy.wire_api="responses"`,
 			"-c", `model_providers.openlinker_proxy.supports_websockets=false`,
 		)
+		if config.codexGatewayKey == "" {
+			args = append(args, "-c", `model_providers.openlinker_proxy.env_key="CODEX_API_KEY"`)
+		}
 	}
 	if sandbox == "danger-full-access" {
 		// This mode is intended for an external isolation boundary such as the

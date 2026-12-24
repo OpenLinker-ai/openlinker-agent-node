@@ -40,7 +40,7 @@ func recoverPrivatePackage(root *os.Root, agentID, digest string, files map[stri
 func writeCacheIgnore(root *os.Root) error {
 	const name = ".gitignore"
 	const contents = "# OpenLinker generated cache; never add package contents\n*\n"
-	if data, err := root.ReadFile(name); err == nil && string(data) == contents {
+	if holds(root, name, contents) {
 		return nil
 	}
 	// Only replace this generated marker. Never follow an existing link or
@@ -74,7 +74,7 @@ func writeCacheIgnore(root *os.Root) error {
 	// Link is exclusive on all supported platforms; another concurrent loader
 	// may already have installed the identical marker.
 	if err := root.Link(temporary, filepath.Clean(name)); err != nil {
-		if data, readErr := root.ReadFile(name); readErr == nil && string(data) == contents {
+		if holds(root, name, contents) {
 			return nil
 		}
 		return err

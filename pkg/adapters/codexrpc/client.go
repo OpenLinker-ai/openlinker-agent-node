@@ -16,6 +16,9 @@ import (
 // MaxOutputBytes bounds an individual protocol message, not process lifetime.
 const MaxOutputBytes = 4 << 20
 const maxQueuedMessages = 128
+const maxWaitingEvents = 4096
+
+var maxWaitingBytes = maxQueuedMessages * MaxOutputBytes
 
 // Error deliberately excludes the provider's diagnostic text from Error().
 // Message/Data are untrusted protocol data, never a tool authorization.
@@ -28,6 +31,15 @@ type Error struct {
 func (e *Error) Error() string {
 	return fmt.Sprintf("Codex RPC rejected the request (code %d)", e.Code)
 }
+
+var ErrProtocol = errors.New("Codex broke its app-server protocol")
+
+type ProtocolError string
+
+const errQueueExceeded = ProtocolError("Codex RPC notification queue exceeded")
+
+func (e ProtocolError) Error() string        { return string(e) }
+func (e ProtocolError) Is(target error) bool { return target == ErrProtocol }
 
 type Message struct {
 	ID     json.RawMessage `json:"id,omitempty"`
@@ -53,7 +65,7 @@ type Client struct {
 // New starts exactly two bounded I/O pumps. stop must terminate the process and
 // close its pipes, including a writer blocked on an unresponsive child.
 func New(in io.Writer, out io.Reader, stop func()) *Client {
-	c := &Client{pending: map[string]chan Message{}, done: make(chan struct{}), events: make(chan Message, maxQueuedMessages), writes: make(chan Message, maxQueuedMessages), stop: stop}
+	c := &Client{pending: map[string]chan Message{}, done: make(chan struct{}), events: make(chan Message, maxWaitingEvents), writes: make(chan Message, maxQueuedMessages), stop: stop}
 	c.wg.Add(2)
 	go func() { defer c.wg.Done(); c.read(out) }()
 	go func() { defer c.wg.Done(); c.write(in) }()
@@ -73,6 +85,9 @@ func (c *Client) fail(err error) {
 }
 func (c *Client) Close() { c.fail(io.EOF); c.wg.Wait() }
 func (c *Client) send(ctx context.Context, message Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -124,10 +139,10 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 			return nil
 		}
 		if len(message.Result) == 0 {
-			return errors.New("Codex RPC response is missing result")
+			return ProtocolError("Codex RPC response is missing result")
 		}
 		if err := json.Unmarshal(message.Result, result); err != nil {
-			return errors.New("Codex RPC response has an invalid shape")
+			return ProtocolError("Codex RPC response has an invalid shape")
 		}
 		return nil
 	}
@@ -149,14 +164,15 @@ func (c *Client) write(in io.Writer) {
 func (c *Client) read(out io.Reader) {
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 4096), MaxOutputBytes+1)
+	var waiting backlog
 	for scanner.Scan() {
 		if len(scanner.Bytes()) > MaxOutputBytes {
-			c.fail(errors.New("Codex RPC output exceeds size limit"))
+			c.fail(ProtocolError("Codex RPC output exceeds size limit"))
 			return
 		}
 		var message Message
 		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
-			c.fail(errors.New("Codex RPC emitted malformed JSON"))
+			c.fail(ProtocolError("Codex RPC emitted malformed JSON"))
 			return
 		}
 		if message.Method != "" {
@@ -169,24 +185,28 @@ func (c *Client) read(out io.Reader) {
 				case <-c.done:
 					return
 				default:
-					c.fail(errors.New("Codex RPC reply queue exceeded"))
+					c.fail(ProtocolError("Codex RPC reply queue exceeded"))
 					return
 				}
 			} else {
+				if !waiting.admit(len(scanner.Bytes()), len(c.events)) {
+					c.fail(errQueueExceeded)
+					return
+				}
 				select {
 				case c.events <- message:
 				case <-c.done:
 					return
 				default:
 					// Do not block response routing while the consumer waits in Call.
-					c.fail(errors.New("Codex RPC notification queue exceeded"))
+					c.fail(errQueueExceeded)
 					return
 				}
 			}
 			continue
 		}
 		if len(message.ID) == 0 || (message.Error == nil && len(message.Result) == 0) {
-			c.fail(errors.New("Codex RPC emitted an invalid response"))
+			c.fail(ProtocolError("Codex RPC emitted an invalid response"))
 			return
 		}
 		c.mu.Lock()
@@ -198,17 +218,39 @@ func (c *Client) read(out io.Reader) {
 			select {
 			case pending <- message:
 			default:
-				c.fail(errors.New("Codex RPC emitted a duplicate response"))
+				c.fail(ProtocolError("Codex RPC emitted a duplicate response"))
 				return
 			}
 		}
 	}
-	if scanner.Err() != nil {
+	switch err := scanner.Err(); {
+	case errors.Is(err, bufio.ErrTooLong):
+		c.fail(ProtocolError("Codex RPC output exceeds size limit"))
+	case err != nil:
 		c.fail(errors.New("Codex RPC stream read failed"))
-	} else {
+	default:
 		c.fail(io.EOF)
 	}
 }
+
+type backlog struct {
+	sizes []int
+	total int
+}
+
+func (waiting *backlog) admit(size, stillWaiting int) bool {
+	for len(waiting.sizes) > stillWaiting {
+		waiting.total -= waiting.sizes[0]
+		waiting.sizes = waiting.sizes[1:]
+	}
+	if waiting.total+size > maxWaitingBytes {
+		return false
+	}
+	waiting.sizes = append(waiting.sizes, size)
+	waiting.total += size
+	return true
+}
+
 func denyRequest(request Message) Message {
 	reply := Message{ID: request.ID}
 	switch request.Method {

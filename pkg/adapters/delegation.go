@@ -38,6 +38,10 @@ func withDelegation(provider Provider, config ProviderConfig) (Provider, error) 
 }
 
 func (provider delegationProvider) Run(ctx context.Context, run RunContext) (openlinker.RuntimeResult, error) {
+	return provider.config.outcomeWithoutPrivateText(provider.serve(ctx, run))
+}
+
+func (provider delegationProvider) serve(ctx context.Context, run RunContext) (openlinker.RuntimeResult, error) {
 	tools, digest, err := agentdelegation.DecodeBound(run.MCPSnapshot, run.Authority != nil)
 	if err != nil {
 		return openlinker.RuntimeResult{}, err
@@ -45,16 +49,22 @@ func (provider delegationProvider) Run(ctx context.Context, run RunContext) (ope
 	if len(tools) == 0 && len(provider.config.DelegationTargets) == 0 {
 		return provider.provider.Run(ctx, run)
 	}
+	toolsFailed := func(message string) (openlinker.RuntimeResult, error) {
+		if run.Emit != nil {
+			if err := run.Emit("run.mcp_bindings.failed", agentdelegation.BoundReceipt(tools)); err != nil {
+				return openlinker.RuntimeResult{}, err
+			}
+		}
+		return failedResult("MCP_TOOLS_UNAVAILABLE", message), nil
+	}
 	unavailable := func(err error) (openlinker.RuntimeResult, error) {
 		if len(tools) == 0 {
 			return openlinker.RuntimeResult{}, err
 		}
-		if run.Emit != nil {
-			if emitErr := run.Emit("run.mcp_bindings.failed", agentdelegation.BoundReceipt(tools)); emitErr != nil {
-				return openlinker.RuntimeResult{}, emitErr
-			}
-		}
-		return failedResult("MCP_TOOLS_UNAVAILABLE", "Selected MCP tools could not be loaded. Review the Host and tool configuration."), nil
+		return toolsFailed("Selected MCP tools could not be loaded. Review the Host and tool configuration.")
+	}
+	if len(tools) != 0 && refusesEveryTool(provider.config) {
+		return toolsFailed("The tools selected for this Agent cannot be used, because it refuses every tool call. Its operator can turn session isolation on or set ACP_PERMISSION=allow.")
 	}
 	binary, err := provider.host.Resolve(ctx)
 	if err != nil {

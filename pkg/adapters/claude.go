@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providerstream"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
@@ -40,6 +41,10 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 	if config.SessionIsolation.Enabled() {
 		config.Provider = "claude"
 	}
+	waited, checkErr := recheckChangedClient(ctx, config)
+	if checkErr != nil {
+		return unverifiedIsolation(ctx, checkErr)
+	}
 	config, closeSandbox, isolationErr := prepareIsolatedSession(ctx, config, run)
 	if isolationErr != nil {
 		return openlinker.RuntimeResult{}, isolationErr
@@ -67,46 +72,59 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	requestCtx, cancel := context.WithTimeout(ctx, timeout-waited)
 	defer cancel()
 	releaseAuth, authErr := acquireHostAuthPermit(requestCtx, config, run.Emit)
 	if authErr != nil {
 		return openlinker.RuntimeResult{}, authErr
 	}
 	defer func() { resultErr = errors.Join(resultErr, releaseAuth()) }()
+	var guardErr error
+	requestCtx, config, guardErr = guardSession(requestCtx, config)
+	if guardErr != nil {
+		return resourceOutcome(guardErr, guardErr)
+	}
+	defer func() { resultValue, resultErr = settleSession(requestCtx, config, resultValue, resultErr) }()
+	report, allReported := reportInBackground(requestCtx, run.Emit)
+	defer allReported()
 
 	sessionNamespace, sessionKey := providerSessionScope("claude", config, run)
-	sessionPath := sessionStorePath(config.SessionStore, "claude", workspace)
-	sessionID := ""
+	sessions := storedSessions(config, "claude", workspace)
+	var remembered providersession.Record
 	clientMode := providerSessionClientMode(config) + skillPackageSessionMode(run)
-	clientModeGeneration := uint64(1)
 	if config.SessionReuse && sessionKey != "" {
 		if config.sandbox == nil {
-			unlock := lockSession(sessionNamespace, workspace, sessionKey)
+			unlock, err := lockSession(requestCtx, sessionNamespace, workspace, sessionKey)
+			if err != nil {
+				return openlinker.RuntimeResult{}, claudeCanceledResult(err, timeout)
+			}
 			defer unlock()
 		}
-		sessionID, clientModeGeneration, _ = loadSessionForClientMode(
-			sessionPath,
+		var err error
+		if remembered, _, err = loadSessionForClientMode(
+			sessions,
 			sessionNamespace,
 			workspace,
 			sessionKey,
 			clientMode,
-		)
+		); err != nil {
+			return openlinker.RuntimeResult{}, err
+		}
 	}
-	resumed := sessionID != ""
+	resumed := remembered.SessionID != ""
 	recovered := false
 	var response claudeResponse
 	var successfulResumeSessionID string
 	for attempt := 0; attempt < 2; attempt++ {
-		args := claudeArguments(config, permission, sessionID)
+		args := claudeArguments(config, permission, remembered.SessionID)
 		attemptCtx, stopAttempt := context.WithCancel(requestCtx)
 		var command *exec.Cmd
 		if config.sandbox != nil {
 			command = nativeHostCommand(attemptCtx, config, bin, args)
 		} else {
 			command = exec.CommandContext(attemptCtx, bin, args...) // #nosec G204 -- operator-configured binary, no shell.
+			configureProviderProcess(command)
 		}
-		configureProviderProcess(command)
 		command.Dir = workspace
 		environment := config.Env
 		if environment == nil {
@@ -122,37 +140,37 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 		command.Stdin = strings.NewReader(
 			buildPrompt(
 				"Claude Code",
-				runWithSessionHistory(run, sessionPath, sessionNamespace, workspace, sessionKey, sessionID),
+				runWithSessionHistory(run, remembered),
 			),
 		)
-		observer := providerstream.NewClaudeObserver(run.Emit, nil)
+		observer := providerstream.NewClaudeObserver(report, nil)
 		stdout := newClaudeResultStream(stopAttempt, observer)
 		stderr := &outputTail{}
 		command.Stdout, command.Stderr = stdout, stderr
 		stdout.watchStartup(claudeStartupOutputDeadline)
-		err := command.Run()
+		err, cleanupErr := runClient(command, config)
 		stdout.stop()
 		stopAttempt()
+		if cleanupErr != nil {
+			return openlinker.RuntimeResult{}, errors.Join(requestCtx.Err(), cleanupErr)
+		}
 		var parseErr error
 		response, parseErr = stdout.Result()
-		if parseErr != nil && stdout.err != nil {
-			return openlinker.RuntimeResult{}, parseErr
+		if parseErr != nil && stdout.err != nil && requestCtx.Err() == nil {
+			return failedResult(codeProtocol, parseErr.Error()+"; check the Claude Code CLI on the Node host."), nil
 		}
 		if stdout.authFailure != "" && ctx.Err() == nil {
-			return claudeAuthFailedResult(stdout.authFailure), nil
+			return claudeAuthFailedResult(config.withoutPrivateText(stdout.authFailure)), nil
 		}
 		if stdout.silentStartup() && requestCtx.Err() == nil {
 			if claudeAuthFailureText(stderr.String()) {
-				return claudeAuthFailedResult(stderr.String()), nil
+				return claudeAuthFailedResult(config.withoutPrivateText(stderr.WholeLines())), nil
 			}
-			return failedResult("PROVIDER_UNRESPONSIVE", fmt.Sprintf("Claude Code produced no output within %s; check the Claude CLI login and network on the Node host.", claudeStartupOutputDeadline)), nil
+			return failedResult(codeUnresponsive, fmt.Sprintf("Claude Code produced no output within %s; check the Claude CLI login and network on the Node host.", claudeStartupOutputDeadline)), nil
 		}
 		stoppedAfterFailure := stdout.found && response.failureMessage() != "" && requestCtx.Err() == nil
 		if ctxErr := requestCtx.Err(); ctxErr != nil && !stoppedAfterFailure {
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				return openlinker.RuntimeResult{}, fmt.Errorf("Claude timed out after %s", timeout)
-			}
-			return openlinker.RuntimeResult{}, ctxErr
+			return openlinker.RuntimeResult{}, claudeCanceledResult(ctxErr, timeout)
 		}
 		if err == nil {
 			err = parseErr
@@ -161,38 +179,42 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 			}
 		}
 		if err != nil {
-			if sessionID != "" && attempt == 0 && missingProviderSession(response.failureMessage()+"\n"+stderr.String()) {
-				if deleteErr := deleteSessionID(sessionPath, sessionNamespace, workspace, sessionKey); deleteErr != nil {
+			if remembered.SessionID != "" && attempt == 0 && missingProviderSession(response.failureMessage()+"\n"+stderr.String()) {
+				if deleteErr := deleteSessionID(sessions, sessionNamespace, workspace, sessionKey); deleteErr != nil {
 					return openlinker.RuntimeResult{}, fmt.Errorf("Claude session recovery failed: %w", deleteErr)
 				}
-				sessionID = ""
+				remembered.SessionID = ""
 				recovered = true
 				continue
 			}
-			diagnostic := strings.TrimSpace(strings.Join([]string{strings.TrimSpace(response.failureMessage()), strings.TrimSpace(stderr.String())}, "\n"))
-			if claudeAuthFailureText(diagnostic) {
+			loginRefused := claudeAuthFailureText(response.failureMessage() + "\n" + stderr.String())
+			diagnostic := config.withoutPrivateText(strings.TrimSpace(strings.TrimSpace(response.failureMessage()) + "\n" + strings.TrimSpace(stderr.WholeLines())))
+			if loginRefused {
 				return claudeAuthFailedResult(diagnostic), nil
+			}
+			if failure, known := claudeFailedResult(stdout.report.kind, config.withoutPrivateText(stdout.report.text)); known {
+				return failure, nil
 			}
 			return openlinker.RuntimeResult{}, fmt.Errorf("Claude failed: %w: %s", err, boundedText(diagnostic, 500, "no diagnostic output"))
 		}
 		// Bind evidence to this successful invocation, never a failed resume
 		// discarded by the missing-session retry or the subsequently saved map.
-		successfulResumeSessionID = sessionID
+		successfulResumeSessionID = remembered.SessionID
 		break
 	}
 	summary := strings.TrimSpace(response.Result)
 	if summary == "" {
-		return openlinker.RuntimeResult{}, errors.New("Claude completed without a final result")
+		return failedResult(codeIncomplete, emptyAnswerText("Claude Code")), nil
 	}
 	if config.SessionReuse && sessionKey != "" && strings.TrimSpace(response.SessionID) != "" {
 		if err := saveSessionForClientMode(
-			sessionPath,
+			sessions,
 			sessionNamespace,
 			workspace,
 			sessionKey,
 			response.SessionID,
 			clientMode,
-			clientModeGeneration,
+			remembered.ClientModeGeneration,
 			run,
 		); err != nil {
 			return openlinker.RuntimeResult{}, sessionPersistenceError("Claude", err)
@@ -224,12 +246,19 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 	}, nil
 }
 
+func claudeCanceledResult(cause error, timeout time.Duration) error {
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return fmt.Errorf("Claude timed out after %s", timeout)
+	}
+	return cause
+}
+
 func claudeAuthFailedResult(reported string) openlinker.RuntimeResult {
 	message := "Claude Code on this Node host is not signed in or its login has expired; sign in to the Claude CLI on the host again, then retry."
 	if reported = strings.TrimSpace(reported); reported != "" {
 		message += " Claude reported: " + reported
 	}
-	return failedResult("PROVIDER_AUTH_FAILED", boundedText(message, 500, "Claude authentication failed"))
+	return failedResult(codeAuthentication, boundedText(message, 500, "Claude authentication failed"))
 }
 
 func claudeArguments(config ProviderConfig, permission, sessionID string) []string {

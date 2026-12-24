@@ -8,25 +8,31 @@ import (
 	"sync"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/skillpackages"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
-// NativeAdapter embeds the canonical Codex/Claude execution backend. Agent Node
+// NativeAdapter embeds the canonical Codex/Claude/ACP execution backend. Agent Node
 // owns hosting and SDK lifecycle, and never reimplements a provider protocol.
 type NativeAdapter struct {
 	Config         agentexec.ProviderConfig
+	APIKeyFile     string
 	once           sync.Once
 	provider       agentexec.Provider
 	providerErr    error
 	configOnce     sync.Once
 	preparedConfig agentexec.ProviderConfig
 	configErr      error
+	limitations    []string
 }
 
 func (adapter *NativeAdapter) configuration() (agentexec.ProviderConfig, error) {
 	adapter.configOnce.Do(func() {
 		adapter.preparedConfig, adapter.configErr = prepareNativeCredentials(adapter.Config)
+		if adapter.configErr == nil {
+			adapter.preparedConfig, adapter.configErr = prepareAgentKey(adapter.preparedConfig, adapter.APIKeyFile)
+		}
 	})
 	return adapter.preparedConfig, adapter.configErr
 }
@@ -50,7 +56,7 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := agentexec.CheckSessionIsolation(ctx, config); err != nil {
+	if adapter.limitations, err = agentexec.VerifySessionIsolation(ctx, config); err != nil {
 		return err
 	}
 	if _, err := agentexec.CheckProviderCLI(ctx, config); err != nil {
@@ -68,11 +74,32 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	return err
 }
 
+func (adapter *NativeAdapter) IsolationLimitations() []string { return adapter.limitations }
+
+func (adapter *NativeAdapter) UncheckedLogin() string {
+	config, err := adapter.configuration()
+	if err != nil || !agentexec.UsesUncheckedLogin(config) {
+		return ""
+	}
+	return config.ACPAgent.Name
+}
+
 func (adapter *NativeAdapter) RuntimeFeatures() []string {
 	features := skillpackages.Features(adapter.Config.Provider)
 	// Startup preflight fails explicitly; transient failures must not shrink an enrolled feature set.
 	features = append(features, agentdelegation.Feature, openlinker.RuntimeDelegatedRunReadFeature)
+	if adapter.Config.SessionIsolation.Enabled() {
+		features = append(features, sessionsandbox.Feature)
+	}
 	return features
+}
+
+func (adapter *NativeAdapter) StopLeftovers(ctx context.Context) (int, error) {
+	return sessionsandbox.StopLeftovers(ctx, adapter.Config.SessionIsolation)
+}
+
+func (adapter *NativeAdapter) MaintainSessions(ctx context.Context) (sessionsandbox.MaintenanceReport, error) {
+	return sessionsandbox.Maintain(ctx, adapter.Config.SessionIsolation)
 }
 
 func (adapter *NativeAdapter) Run(ctx context.Context, input any, run RunContext) (any, error) {

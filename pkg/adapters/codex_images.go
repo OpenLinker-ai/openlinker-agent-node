@@ -42,6 +42,9 @@ func materializeCodexImages(ctx context.Context, run RunContext, workspace strin
 		if err != nil {
 			return nil, err
 		}
+		if config.sandbox != nil {
+			fetcher.OpenWorkspace = config.openForAttachments
+		}
 		return fetcher.Materialize(ctx, workspace, fields)
 	}()
 	if err == nil {
@@ -57,6 +60,21 @@ func materializeCodexImages(ctx context.Context, run RunContext, workspace strin
 		return nil, &result, nil
 	}
 	return nil, nil, err
+}
+
+func (config ProviderConfig) openForAttachments() (*os.Root, error) {
+	if err := config.sandbox.RemoveFromWorkspace(imageinput.DirectoryName); err != nil {
+		return nil, err
+	}
+	return config.sandbox.OpenWorkspace()
+}
+
+func removeCodexImages(images *imageinput.Set, config ProviderConfig) error {
+	err := images.Cleanup()
+	if err == nil || config.sandbox == nil {
+		return err
+	}
+	return config.sandbox.RemoveFromWorkspace(imageinput.DirectoryName)
 }
 
 // codexImageFetcherFor validates and applies the download options shared by

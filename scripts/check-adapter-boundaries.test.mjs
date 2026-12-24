@@ -5,11 +5,83 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { checkAdapterBoundaries, jsonObjects, nodeModule } from "./check-adapter-boundaries.mjs";
+import { checkAdapterBoundaries, checkAgentNeutrality, checkSessionFiles, goStrings, jsonObjects, nodeModule } from "./check-adapter-boundaries.mjs";
 
 test("Go JSON streams are nonempty, complete and structurally parsed", () => {
   assert.deepEqual(jsonObjects(' {"Path":"brace } and \\\" quote"}\n{"Main":true}'), [{Path: 'brace } and " quote'}, {Main: true}]);
   for (const value of ["", " ", "{}garbage", '{"Path":', "[]", "{} {}x"]) assert.throws(() => jsonObjects(value));
+});
+
+test("Go string literals are found with their lines and without comments", () => {
+  const source = 'package a\n// "comment"\n/* "block"\n "more" */\nvar a = "one \\" two" // "tail"\nvar r = \'"\'\nvar q = \'\\\'\'\nvar b = `raw // "inside"\nsecond`\nvar c = "three"\n';
+  assert.deepEqual(goStrings(source), [{line: 5, text: 'one \\" two'}, {line: 8, text: 'raw // "inside"\nsecond'}, {line: 10, text: "three"}]);
+});
+
+test("agents are described by definition files and never named in Node code", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "openlinker-agent-neutrality-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  async function file(path, contents) {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), contents);
+  }
+  const code = (body) => `package adapters\n\n${body}\n`;
+  const definition = {id: "sample", name: "Sample CLI", command: "sample-cli", model_access: {api_key_env: "THE_KEY", base_url_env: "THE_URL"}};
+  await file("cmd/node/main.go", "package main\n\nfunc main() {}\n");
+  await file("internal/host/host.go", 'package host\n\nconst note = "resampled samples"\n');
+  await assert.rejects(async () => checkAgentNeutrality(root), /ENOENT/, "missing definitions must fail closed");
+  await file("pkg/adapters/acpagent/agents/sample.json", JSON.stringify(definition));
+  await file("pkg/adapters/acp_test.go", code('const agent = "sample"'));
+  await file("pkg/adapters/testdata/agent/main.go", 'package main\n\nconst agent = "sample"\n');
+  await file("pkg/adapters/acp.go", code("// sample is described by its definition file\nvar sample = 1"));
+  assert.deepEqual(checkAgentNeutrality(root), {agents: ["sample"], files: 3});
+  for (const body of [
+    'func special(id string) bool { return id == "sample" }',
+    'const message = "Run Sample CLI again"',
+    "const program = `/opt/sample-cli`",
+    'const variable = "THE_KEY"',
+    'const variable = "THE_URL"',
+  ]) {
+    await file("pkg/adapters/acp.go", code(body));
+    assert.throws(() => checkAgentNeutrality(root), /agent-specific code at pkg\/adapters\/acp\.go:3 /, body);
+  }
+  await file("pkg/adapters/acp.go", code("var sample = 1"));
+  checkAgentNeutrality(root);
+  await rm(join(root, "pkg/adapters/acpagent/agents/sample.json"));
+  assert.throws(() => checkAgentNeutrality(root), /no agent definitions/);
+});
+
+test("this repository names no agent in its code", () => {
+  const checked = checkAgentNeutrality(join(import.meta.dirname, ".."));
+  assert.ok(checked.agents.includes("gemini") && checked.files > 50);
+});
+
+test("files of a session are changed only through an opened directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "openlinker-session-files-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessions = join(root, "pkg/adapters/sessionsandbox");
+  const file = (name, body) => writeFile(join(sessions, name), `package sessionsandbox\n\n${body}\n`);
+  assert.throws(() => checkSessionFiles(root), /ENOENT/, "a missing package must fail closed");
+  await mkdir(sessions, { recursive: true });
+  assert.throws(() => checkSessionFiles(root), /no Go sources/);
+  await file("session_test.go", "func leave(path string) { _ = os.RemoveAll(path) }");
+  assert.throws(() => checkSessionFiles(root), /no Go sources/);
+  const allowed = [
+    "func (owned session) leave() error { return owned.directory.Remove(name) }",
+    "func look(path string) bool { _, err := os.Lstat(path); return err == nil }",
+    'var note = "os.RemoveAll(path)" // os.RemoveAll(path)',
+    "func leave(path string) error { return syscall.Rmdir(path) }",
+    "func reuse(files *os.Root) error { return files.RemoveAll(name) }",
+  ];
+  await file("session.go", allowed.join("\n"));
+  assert.deepEqual(checkSessionFiles(root), { files: 1 });
+  for (const call of ["Remove", "RemoveAll", "Chmod", "Chown", "Lchown", "Chtimes", "Truncate", "WriteFile", "Create", "CreateTemp", "MkdirTemp", "OpenFile", "Link", "Symlink"]) {
+    await file("session.go", `${allowed[2]}\n\nvar change = os.${call}`);
+    assert.throws(() => checkSessionFiles(root), new RegExp(`pkg/adapters/sessionsandbox/session\\.go:5 .*os\\.${call}\\b`), call);
+  }
+});
+
+test("this repository changes files of a session only through an opened directory", () => {
+  assert.ok(checkSessionFiles(join(import.meta.dirname, "..")).files > 10);
 });
 
 test("real isolated Go graphs reject direct, transitive, replacement, host and platform contamination", { timeout: 240_000 }, async (t) => {
