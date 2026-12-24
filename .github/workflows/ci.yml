@@ -48,6 +48,28 @@ jobs:
           export OPENLINKER_TEST_NATIVE_CODEX_BIN="$(node tools/native-client-tests/path.mjs codex)"
           export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude)"
           bash scripts/test-native-session-isolation.sh
+      - name: Start a systemd user manager for the runner account
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          timeout 60 bash -c 'until [ -S "/run/user/$(id -u)/bus" ]; do sleep 1; done'
+      - name: Install, run, kill, roll back and uninstall a real user service
+        env:
+          OPENLINKER_TEST_SERVICE_ACCEPTANCE: install-real-user-service
+          OPENLINKER_TEST_SERVICE_EVIDENCE_DIR: ${{ runner.temp }}/service-acceptance-evidence
+        run: |
+          export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude)"
+          bash scripts/test-service-acceptance.sh
+      - name: Keep the service acceptance record
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: service-acceptance-${{ matrix.os }}
+          path: ${{ runner.temp }}/service-acceptance-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
   test:
     runs-on: ubuntu-latest
@@ -86,10 +108,13 @@ jobs:
       - name: Test CI bubblewrap userns authorization
         run: node --test scripts/ci-authorize-bwrap-userns.test.mjs
 
+      - name: Test the service acceptance opt-in gate
+        run: node --test scripts/test-service-acceptance.test.mjs
+
       - name: Check isolated adapter boundaries and negative controls
         run: |
           node scripts/generate-codex-rpc.mjs --check
-          node --test scripts/check-adapter-boundaries.test.mjs
+          node --test scripts/check-adapter-boundaries.test.mjs scripts/check-service-host-boundaries.test.mjs
           node scripts/check-adapter-boundaries.mjs
 
       - name: Vet
@@ -112,3 +137,5 @@ jobs:
           go-version-file: go.mod
       - name: Reuse private skill cache with Windows permission semantics
         run: go test -count=1 -run 'Test(LoadReusesPrivateFiles|DamagedPrivateCache|CommandsUseProviderEnvironment)' ./pkg/adapters/skillpackages
+      - name: Reject the service command where it is not supported
+        run: go test -count=1 -v -run '^TestServiceCommandIsUnsupportedOnThisPlatform$' ./cmd/openlinker-agent-node

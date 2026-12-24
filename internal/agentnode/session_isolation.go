@@ -14,6 +14,8 @@ import (
 // cannot start. There is never an automatic unsandboxed fallback.
 const nativeIsolationHint = "; native session isolation is the default for Codex/Claude, set OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off to run without it"
 
+var errHostAuthWaitEventNeedsIsolation = errors.New("HOST_AUTH_WAIT_STATUS_EVENT requires native Codex or Claude isolation")
+
 // defaultSessionRoot is a sibling of the host-auth coordination directory, not
 // inside it, so tool-writable session storage never overlaps the lock files.
 func defaultSessionRoot(get EnvLookup) (string, error) {
@@ -92,7 +94,7 @@ func parseSessionIsolation(get EnvLookup, defaultNative bool) (c sessionsandbox.
 
 // Only model-driven local clients can be isolated; other adapters reject any
 // native-only setting instead of silently ignoring it.
-func unisolatedAdapterOptions(get EnvLookup, authConcurrency string) error {
+func unisolatedAdapterOptions(get EnvLookup, authConcurrency string, authWaitEvent bool) error {
 	c, err := sessionIsolationFromEnv(get, false)
 	if err != nil {
 		return err
@@ -103,11 +105,14 @@ func unisolatedAdapterOptions(get EnvLookup, authConcurrency string) error {
 	if authConcurrency != "" {
 		return errors.New("HOST_AUTH_CONCURRENCY requires native Codex or Claude isolation")
 	}
+	if authWaitEvent {
+		return errHostAuthWaitEventNeedsIsolation
+	}
 	return nil
 }
 
 // providerIsolationFromEnv applies the native default for Codex and Claude.
-func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string) (sessionsandbox.Config, error) {
+func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string, authWaitEvent bool) (sessionsandbox.Config, error) {
 	// Only the Codex adapter reads its mock response, which starts no client and
 	// so keeps the unisolated default. A leftover Codex mock variable must never
 	// turn off isolation for the real Claude client.
@@ -121,6 +126,9 @@ func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string) (
 	}
 	if !c.Enabled() && authConcurrency != "" {
 		return c, errors.New("HOST_AUTH_CONCURRENCY requires native Codex or Claude isolation")
+	}
+	if !c.Enabled() && authWaitEvent {
+		return c, errHostAuthWaitEventNeedsIsolation
 	}
 	if !c.Enabled() {
 		return c, nil

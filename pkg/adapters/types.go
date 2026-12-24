@@ -19,13 +19,14 @@ type ProviderConfig struct {
 	SessionIsolation sessionsandbox.Config
 	// HostAuthConcurrency is experimental: native mode defaults to serial
 	// Node client execution per OS user/provider; client-managed opts out.
-	HostAuthConcurrency  string
-	sandbox              *sessionsandbox.Session
-	toolPolicy           *nativeToolPolicy
-	DelegationTargets    []string
-	DelegationProxyBin   string
-	DelegationBrokerRoot string
-	DelegationSocket     string
+	HostAuthConcurrency     string
+	HostAuthWaitStatusEvent bool
+	sandbox                 *sessionsandbox.Session
+	toolPolicy              *nativeToolPolicy
+	DelegationTargets       []string
+	DelegationProxyBin      string
+	DelegationBrokerRoot    string
+	DelegationSocket        string
 	// Version is supplied by the embedding executable for provider metadata.
 	Version      string
 	Provider     string

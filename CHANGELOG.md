@@ -7,6 +7,46 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 
 ## Unreleased
 
+- Add `openlinker-agent-node service install | run | status | restart | uninstall`
+  for macOS (per-user LaunchAgent) and Linux (systemd user unit). `install` validates
+  the env file with the `--check-config` rules, requires an absolute
+  `OPENLINKER_AGENT_NODE_DATA_DIR`, refuses a data directory that another installed
+  service uses, writes a private `service.env` (directory `0700`, file `0600`; it may
+  contain the Agent Token) and the unit, starts the service and waits up to 30 s for
+  that start: the Node exited, or neither exited nor took the data directory lock,
+  fails and rolls the install back; the Node holds the lock and reached the platform
+  succeeds; the Node holds the lock but has not reached the platform succeeds with a
+  notice. `service run` opens the SDK store before the Worker contacts the platform
+  and hands the same store to the Worker, so a data directory held by a foreground
+  Node fails the install even when the platform does not answer. Success also needs
+  the service manager to report an active job with the reporting process id; a
+  stopped service must be positively confirmed by the service manager. `install`,
+  `restart` and `uninstall` hold one service-management lock. A pending-install
+  record makes a service whose install never finished refuse to serve until
+  `service uninstall` clears it. The service environment is a fixed base set
+  (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`, `LANG`, `LC_*`, `TZ`, and on
+  Linux `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) plus
+  `service.env`; nothing else is inherited, and the unit pins `HOME` and the
+  configuration root. Markers and `status.json` hold fixed reason codes, never error
+  text. `uninstall` keeps `service.env` and never touches the data directory;
+  `--purge-env` removes `service.env`. New persistent files: `service.env`,
+  `status.json` and the `.lock` file under the user configuration directory, the unit
+  file, and on macOS a log file (mode `0600`) under
+  `~/Library/Logs/openlinker-agent-node/`. Identity, credential values, enrolled
+  features, the data directory, spool and session directories are unchanged, nothing
+  is migrated and there is no automatic upgrade. Starting the Node without arguments
+  is unchanged. On Windows every `service` subcommand fails with "not supported".
+  See [docs/background-service.md](./docs/background-service.md).
+- Add `OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT` (native Codex/Claude only,
+  default `false`). When `true`, a Run that waits for host-auth serial admission emits
+  one extra `run.status.changed` event
+  `{"provider":"<codex|claude>","status":"provider_waiting_host_lock","phase":"provider_waiting_host_lock"}`
+  after the existing text line. It carries no path or identity. With the default the
+  event stream is byte-for-byte what it was. `--check-config` reports
+  `host_auth_wait_status_event` only when it is enabled. The library field
+  `ProviderConfig.HostAuthWaitStatusEvent` defaults to `false`, so embedding products
+  that do not set it are unaffected.
+
 - Pin Go SDK `v0.2.1-0.20261204131636-4672a8c70dd8` (openlinker-go main `4672a8c7`, #59).
   The embedded Runtime Worker now returns to WebSocket after falling back to long-poll:
   the WebSocket dial uses its own TLS config with ALPN `http/1.1`, so a pull request that

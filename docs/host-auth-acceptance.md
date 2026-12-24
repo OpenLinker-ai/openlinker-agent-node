@@ -20,7 +20,8 @@ HOME aliases, unsafe directories, cancellation and process death. The Linux
 `TestHostAuthPermitWithPrivateTmp` uses a real bwrap mount/user namespace with
 empty `/tmp` and rebinds the same HOME at a different path. A sentinel confirms
 that `/tmp` is private; the child waits until the parent releases the HOME lock.
-It is a namespace regression, not a test of a shipped systemd unit (none exists).
+It is a namespace regression, not a test of a shipped systemd unit; the unit that
+`service install` writes is covered separately by `scripts/test-service-acceptance.sh`.
 Both actual client Run paths additionally try reading a synthetic state canary,
 writing this directory and unlinking the lock. Host inode/content checks and
 captured tool outputs confirm denial in the tested cases. Credentials remain

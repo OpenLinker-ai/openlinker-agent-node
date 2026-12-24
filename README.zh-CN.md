@@ -143,6 +143,35 @@ SDK 加密 spool 的上限是 512 MiB 和 10,000 条记录。使用量达到 80%
 记录损坏、认证失败、key 丢失或容量耗尽都会 fail closed；未 ACK Result 不会因 TTL
 自动删除。
 
+## 作为后台服务运行
+
+在 macOS 和 Linux 上，Node 可以把自己装成当前用户的后台服务：登录时启动，崩溃后自动重启。
+
+```bash
+openlinker-agent-node service install --name claude-review --env-file ./claude-review.env
+openlinker-agent-node service status --name claude-review
+openlinker-agent-node service restart --name claude-review
+openlinker-agent-node service uninstall --name claude-review
+```
+
+环境文件里写的就是前台启动时用的那些环境变量，每行一个 `NAME=value`，不加引号；
+`OPENLINKER_AGENT_NODE_DATA_DIR` 必须是绝对路径。`install` 用与 `--check-config` 相同的
+校验检查它，复制成私有的 `service.env`（权限 `0600`，里面可能有 Agent Token），启动服务，
+并等到 Node 拿到数据目录的锁、连上平台。Node 退出或者始终没拿到锁时，安装失败并回滚；
+已拿到锁但平台暂时连不上时，安装成功并给出提示。数据目录正被另一个已装的服务或前台
+Node 使用时会被拒绝。
+
+`uninstall` 保留 `service.env`，任何情况下都不碰数据目录；加 `--purge-env` 才删除
+`service.env`。装成服务不改变 Node 的身份、凭据、登记的特性和持久路径，也不会升级程序。
+服务只得到一小组固定的基础环境变量加上 `service.env`，终端和服务管理器里的其他变量都不会带进去，
+所以 Provider 的 key、配置目录和代理都要写进环境文件。
+后台环境的 `PATH` 与终端不同：Provider 请写绝对路径，或者在环境文件里设置 `PATH`。
+Linux 上要在退出登录后继续运行，需要开启 linger（`loginctl enable-linger "$USER"`）。
+Windows 不支持。
+
+文件位置、安装规则、`status` 的字段和验收方法见
+[把 Agent Node 装成后台服务](docs/background-service.zh-CN.md)。
+
 ## 必需的 Agent Node 配置
 
 启动时，Go SDK Worker 会读取
@@ -483,6 +512,9 @@ OPENLINKER_PUBLIC_A2A_TOKEN=optional-bearer-token
 - 收到 SIGTERM 或 SIGINT 时，Node 通过 SDK Worker 的 Stop 停止：在途 Run 享有 SDK 自身 10s
   宽限后才取消 adapter，随后关闭 SDK store。整个关闭过程上限为 15s；关闭仍在进行时再收到一次信号，
   会立即按同一超时路径退出。服务管理器应留出超过 15s 的时间（例如 `docker stop -t 20`）以便正常退出。
+  `service install` 写出的单元留了 25s。
+- `service install` 写出的 `service.env` 里可能有 Agent Token 和模型 API key。它的权限是 `0600`，
+  默认的 `uninstall` 会保留它。
 - 请在 SDK spool 达到 80% 前告警并释放容量或完成上传；不要手工删除 `.record`、journal、identity 或 key 文件。
 - 提 Issue 前删除凭证、私有 URL、客户 payload 和 adapter 日志。
 
@@ -531,6 +563,9 @@ Codex/Claude 默认 `SESSION_ISOLATION=native`，会话目录默认
 Codex 在此模式关闭客户端内图片读取与主机通知命令。一个 Node 保留多个会话并支持 A-B-A
 恢复；native 客户端默认按共享主机 HOME 和 Provider 串行运行，减少共用登录的刷新重叠。
 `HOST_AUTH_CONCURRENCY=client-managed` 显式放开并发；独立的桌面和终端客户端不参与此锁。
+设置 `OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT=true` 后，等待这把锁的 Run 会多发一个
+`run.status.changed` 事件，`status` 和 `phase` 都是 `provider_waiting_host_lock`；默认关闭，
+关闭时事件流不变。
 
 详见[主机认证与原生隔离](docs/native-session-isolation.zh-CN.md)：macOS/Linux 安装、
 版本要求、迁移、网关行为及验收边界。这是源码变更，不会自动升级二进制或切换运行中

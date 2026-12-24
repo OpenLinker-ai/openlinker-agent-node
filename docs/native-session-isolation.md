@@ -82,7 +82,11 @@ This is a host-local file lock, not distributed coordination.
 
 The lock covers client startup, exit, retries and session persistence. Waiting is
 cancellable, counts toward the Run timeout, uses an assigned capacity slot and
-emits one status event. For serial mode, explicitly set
+emits one status event. By default that is one `run.message.delta` text line.
+With `HOST_AUTH_WAIT_STATUS_EVENT=true` the waiting Run also emits one
+`run.status.changed` event whose `status` and `phase` are
+`provider_waiting_host_lock`, with the provider name and no path or identity;
+nothing else in the event stream changes. For serial mode, explicitly set
 `OPENLINKER_AGENT_NODE_CAPACITY=1` so this Node does not reserve extra Runs that
 could be dispatched elsewhere. Node does not silently change configured capacity.
 Waiters retry every 50ms; this is not FIFO. Sustained contention may cause a waiter
@@ -164,6 +168,7 @@ adapters are never isolated. Options use the `OPENLINKER_AGENT_NODE_` prefix:
 | --- | --- |
 | `SESSION_ISOLATION` | `native` (default for Codex/Claude) or `off` |
 | `HOST_AUTH_CONCURRENCY` | Native only: unset/`serial` serializes Node clients per shared host HOME/provider; `client-managed` explicitly allows concurrent clients |
+| `HOST_AUTH_WAIT_STATUS_EVENT` | Native only, default `false`: `true` adds one `run.status.changed` event (`provider_waiting_host_lock`) when a Run waits for serial admission. Other adapters and `SESSION_ISOLATION=off` reject `true` |
 | `SESSION_ROOT` | Private persistent storage outside any git worktree; default `$HOME/.local/state/openlinker-agent-node-sessions` |
 | `SESSION_TEMP_ROOT` | Optional private, short temporary root (resolved path ≤40 bytes) |
 | `SESSION_READ_PATHS` | JSON array of additional read-only code/library paths for shell tools; may not expose auth or session/control directories |

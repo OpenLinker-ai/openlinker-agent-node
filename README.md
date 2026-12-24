@@ -206,6 +206,42 @@ space for journal/control progress. Corruption, authentication failure, a
 missing key, or exhausted capacity fails closed; unacknowledged Results are
 never expired or deleted.
 
+## Run as a background service
+
+On macOS and Linux the Node can install itself as a per-user background service
+that starts at login and restarts after a crash:
+
+```bash
+openlinker-agent-node service install --name claude-review --env-file ./claude-review.env
+openlinker-agent-node service status --name claude-review
+openlinker-agent-node service restart --name claude-review
+openlinker-agent-node service uninstall --name claude-review
+```
+
+The env file holds the same environment variables as a foreground start, one
+`NAME=value` per line without quotes, and `OPENLINKER_AGENT_NODE_DATA_DIR` must
+be an absolute path. `install` validates it like `--check-config`, copies it to
+a private `service.env` (mode `0600`, which may contain the Agent Token), starts
+the service and waits until the Node holds its data directory lock and reaches
+the platform. If the Node exits or never takes the lock, the install fails and
+is rolled back; if it holds the lock but the platform is not reachable yet, the
+install succeeds with a notice. A data directory that another installed service
+or a foreground Node is using is refused.
+
+`uninstall` keeps `service.env` and never touches the data directory;
+`--purge-env` also removes `service.env`. Installing a service does not change
+the Node's identity, credentials, enrolled features or persistent paths, and it
+does not upgrade the binary. The service gets a small fixed base environment
+plus `service.env` and nothing else from your shell or the service manager, so
+provider keys, configuration directories and proxies must be in the env file.
+The background `PATH` is not your shell's: use an absolute provider path or set
+`PATH` in the env file. On Linux, enable
+lingering (`loginctl enable-linger "$USER"`) to keep the service running after
+logout. Windows is not supported.
+
+See [Running Agent Node as a background service](docs/background-service.md)
+for file locations, the install rules, `status` fields and acceptance.
+
 ## Required Agent Node configuration
 
 At startup, the Go SDK Worker reads the public connection manifest from
@@ -621,7 +657,9 @@ their lifetime follows client cancellation and the Core stream.
   closes the SDK store. The whole shutdown is bounded at 15s; a second signal
   while it is still running exits immediately through the same timeout path.
   Give the service manager more than 15s (for example `docker stop -t 20`) for
-  a clean exit.
+  a clean exit. Units written by `service install` allow 25s.
+- `service.env`, written by `service install`, can contain the Agent Token and
+  model API keys. It is private (`0600`) and is kept by a default `uninstall`.
 - Redact credentials, private URLs, customer payloads, and adapter logs before
   filing an issue.
 - Alert before the SDK spool reaches 80%. Free space or complete existing uploads;
@@ -686,6 +724,10 @@ One Node retains multiple conversations and persistent A-B-A continuation. Nativ
 clients default to serial admission per shared host HOME/provider to reduce shared-login
 refresh overlap. `HOST_AUTH_CONCURRENCY=client-managed` explicitly opts into
 parallel clients; independently launched desktop/terminal clients are not locked.
+`OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT=true` makes a Run that waits
+for this admission also emit one `run.status.changed` event with `status` and
+`phase` `provider_waiting_host_lock`; it is off by default and the event stream
+is unchanged while it is off.
 
 See [host-auth native isolation](docs/native-session-isolation.md) for macOS/Linux
 setup, supported clients, migration, gateway behavior and verification limits.
