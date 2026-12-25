@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
+
+func readSessionStore(path string) providersession.Store { return providersession.Read(path) }
 
 const sessionTestPrincipal = "ps1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
@@ -39,7 +42,7 @@ func sessionTestRun(run RunContext) RunContext {
 func seedOwnedTestSession(path, provider, workspace, conversation, id, mode string) error {
 	run := sessionTestRun(RunContext{Conversation: &ConversationContext{SessionKey: conversation}})
 	namespace, key := providerSessionScope(provider, ProviderConfig{}, run)
-	return saveSessionForClientMode(path, namespace, workspace, key, id, mode, 1)
+	return saveSessionForClientMode(providersession.File{Path: path}, namespace, workspace, key, id, mode, 1)
 }
 
 func sessionScopeFixture(t *testing.T, name string) (ProviderConfig, string, string) {
@@ -141,7 +144,7 @@ func TestProviderSessionScopeThroughHandler(t *testing.T) {
 			if name == "codex" {
 				legacyMode = "codex_rpc_v1:standard"
 			}
-			if err := saveSessionForClientMode(config.SessionStore, name, config.Workspace, a.Conversation.SessionKey, "unowned-legacy", legacyMode, 7); err != nil {
+			if err := saveSessionForClientMode(providersession.File{Path: config.SessionStore}, name, config.Workspace, a.Conversation.SessionKey, "unowned-legacy", legacyMode, 7); err != nil {
 				t.Fatal(err)
 			}
 			legacy := readSessionStore(config.SessionStore)
@@ -276,7 +279,7 @@ func TestProviderSessionScopeCannotAliasCallerChosenLegacyKey(t *testing.T) {
 			}
 			// Even deliberately choosing the exact new digest as an old conversation
 			// key cannot move that old mapping into the new provider hash domain.
-			if err := saveSessionForClientMode(config.SessionStore, name, config.Workspace, digest, "legacy", mode, 1); err != nil {
+			if err := saveSessionForClientMode(providersession.File{Path: config.SessionStore}, name, config.Workspace, digest, "legacy", mode, 1); err != nil {
 				t.Fatal(err)
 			}
 			old := readSessionStore(config.SessionStore)
@@ -326,7 +329,7 @@ ln -sf "$0" "$helper_dir/codex-linux-sandbox"
 				id = fixtureThread
 			}
 			oldKey := sessionStoreKey(name, prepared.Workspace, run.Conversation.SessionKey)
-			if err := saveSessionForClientMode(prepared.SessionStore, name, prepared.Workspace, run.Conversation.SessionKey, id, mode, 3); err != nil {
+			if err := saveSessionForClientMode(providersession.File{Path: prepared.SessionStore}, name, prepared.Workspace, run.Conversation.SessionKey, id, mode, 3); err != nil {
 				t.Fatal(err)
 			}
 			if err := closeSession(); err != nil {

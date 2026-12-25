@@ -21,6 +21,7 @@ import (
 
 const Feature = "skill_packages.v1"
 const MetadataKey = "_openlinker_skill_packages"
+const DirectoryName = ".openlinker-skills"
 
 // Cache is host configuration, never caller-controlled assignment data.
 // A shared cache must already be owned by the host with mode 02750 and GroupID.
@@ -37,6 +38,9 @@ type Request struct {
 	// CheckCommands is supplied by the product for the Provider identity,
 	// environment and tool filesystem policy, not the Worker's PATH.
 	CheckCommands func(context.Context, []string) error
+	WithoutGit    bool
+	Repair        func() error
+	OpenWorkspace func() (*os.Root, error)
 }
 type Result struct {
 	Digest   string
@@ -74,6 +78,8 @@ type Package struct {
 	Name, Instructions, Directory string
 	Files                         []string
 }
+
+var errNoRealDirectory = errors.New("skill package cache must be a real directory")
 
 var packageIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var packageCommandPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}$`)
@@ -158,55 +164,58 @@ func Load(ctx context.Context, req Request, provider, workspace string, cache Ca
 			return fail(err, "dependency_missing")
 		}
 	}
+	result, err := place(ctx, req, snapshot, bundles, workspace, cache)
+	if err != nil && ctx.Err() == nil && req.Repair != nil {
+		if err = req.Repair(); err == nil {
+			result, err = place(ctx, req, snapshot, bundles, workspace, cache)
+		}
+	}
+	if err != nil && errors.Is(err, ctx.Err()) {
+		return Result{}, err
+	}
+	if err != nil {
+		return fail(err, "package_materialization_failed")
+	}
+	if err := req.Emit("run.skill_packages.loaded", map[string]any{"bindings": receipt}); err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+func place(ctx context.Context, req Request, snapshot Snapshot, bundles []Contents, workspace string, cache Cache) (Result, error) {
 	directory := cache.Directory
 	if directory == "" {
 		if cache.GroupID != 0 {
-			return fail(errors.New("shared cache requires an explicit directory"), "package_materialization_failed")
+			return Result{}, errors.New("shared cache requires an explicit directory")
 		}
 		if workspace == "" {
-			workspace, err = os.Getwd()
+			current, err := os.Getwd()
 			if err != nil {
-				return fail(err, "package_materialization_failed")
+				return Result{}, err
+			}
+			workspace = current
+		}
+		if !req.WithoutGit {
+			if err := protectSkillPackageCache(ctx, workspace); err != nil {
+				return Result{}, err
 			}
 		}
-		if err := protectSkillPackageCache(ctx, workspace); err != nil {
-			return fail(err, "package_materialization_failed")
-		}
-		directory = filepath.Join(workspace, ".openlinker-skills")
-		// Create through os.Root so a workspace cache symlink cannot escape.
-		workRoot, err := os.OpenRoot(workspace)
-		if err != nil {
-			return fail(err, "package_materialization_failed")
-		}
-		err = workRoot.MkdirAll(".openlinker-skills", 0700)
-		workRoot.Close()
-		if err != nil {
-			return fail(err, "package_materialization_failed")
-		}
+		directory = filepath.Join(workspace, DirectoryName)
 	}
-	directory, err = filepath.Abs(directory)
+	directory, err := filepath.Abs(directory)
 	if err != nil {
-		return fail(err, "package_materialization_failed")
+		return Result{}, err
 	}
-	info, err := os.Lstat(directory)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fail(errors.New("skill package cache must be a real directory"), "package_materialization_failed")
-	}
-	if cache.GroupID != 0 {
-		if err := CheckSharedCache(directory, cache.GroupID); err != nil {
-			return fail(err, "package_materialization_failed")
-		}
-	}
-	root, err := os.OpenRoot(directory)
+	root, err := openCache(req, workspace, directory, cache)
 	if err != nil {
-		return fail(err, "package_materialization_failed")
+		return Result{}, err
 	}
 	defer root.Close()
 	if cache.Directory == "" {
 		// A cache may live below an enclosing repository we must not modify.
 		// A local ignore file also covers those workspaces without Git discovery.
 		if err := writeCacheIgnore(root); err != nil {
-			return fail(err, "package_materialization_failed")
+			return Result{}, err
 		}
 	}
 	// Assignment aggregation order is not part of skill selection identity.
@@ -229,7 +238,7 @@ func Load(ctx context.Context, req Request, provider, workspace string, cache Ca
 			recovered[snapshot.Bundles[i].PackageID] = relative
 		}
 		if err != nil {
-			return fail(fmt.Errorf("could not materialize pinned skill package: %w", err), "package_materialization_failed")
+			return Result{}, fmt.Errorf("could not materialize pinned skill package: %w", err)
 		}
 		names := make([]string, 0, len(bundle.Files))
 		for name := range bundle.Files {
@@ -245,10 +254,42 @@ func Load(ctx context.Context, req Request, provider, workspace string, cache Ca
 		digest = sha256.Sum256(append(raw, locations...))
 		result.Digest = hex.EncodeToString(digest[:])
 	}
-	if err := req.Emit("run.skill_packages.loaded", map[string]any{"bindings": receipt}); err != nil {
-		return Result{}, err
-	}
 	return result, nil
+}
+
+func openCache(req Request, workspace, directory string, cache Cache) (*os.Root, error) {
+	if cache.Directory != "" {
+		if !realDirectory(os.Lstat(directory)) {
+			return nil, errNoRealDirectory
+		}
+		if cache.GroupID != 0 {
+			if err := CheckSharedCache(directory, cache.GroupID); err != nil {
+				return nil, err
+			}
+		}
+		return os.OpenRoot(directory)
+	}
+	open := req.OpenWorkspace
+	if open == nil {
+		open = func() (*os.Root, error) { return os.OpenRoot(workspace) }
+	}
+	// Create through os.Root so a workspace cache symlink cannot escape.
+	workRoot, err := open()
+	if err != nil {
+		return nil, err
+	}
+	defer workRoot.Close()
+	if err := workRoot.MkdirAll(DirectoryName, 0700); err != nil {
+		return nil, err
+	}
+	if !realDirectory(workRoot.Lstat(DirectoryName)) {
+		return nil, errNoRealDirectory
+	}
+	return workRoot.OpenRoot(DirectoryName)
+}
+
+func realDirectory(found os.FileInfo, err error) bool {
+	return err == nil && found.IsDir() && found.Mode()&os.ModeSymlink == 0
 }
 
 func SessionMode(digest string) string {
@@ -304,8 +345,7 @@ func materialize(root *os.Root, directory string, files map[string]string, share
 			if err != nil || !info.Mode().IsRegular() || (shared && info.Mode().Perm() != fileMode) {
 				return errors.New("package cache entry is not a regular file")
 			}
-			content, err := root.ReadFile(target)
-			if err != nil || string(content) != files[name] {
+			if !holds(root, target, files[name]) {
 				return errors.New("package cache content does not match its pinned version")
 			}
 			return nil
@@ -335,7 +375,7 @@ func materialize(root *os.Root, directory string, files map[string]string, share
 			writeErr = root.Link(temporary, target)
 		}
 		_ = root.Remove(temporary)
-		if errors.Is(writeErr, os.ErrExist) {
+		if writeErr == nil || errors.Is(writeErr, os.ErrExist) {
 			writeErr = existingMatches()
 		}
 		if writeErr != nil {
@@ -343,6 +383,15 @@ func materialize(root *os.Root, directory string, files map[string]string, share
 		}
 	}
 	return nil
+}
+
+func holds(root *os.Root, name, content string) bool {
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	raw, err := root.ReadFile(name)
+	return err == nil && string(raw) == content
 }
 
 func packageDirectories(root *os.Root, directory string, mode os.FileMode) error {

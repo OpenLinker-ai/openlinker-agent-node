@@ -98,10 +98,11 @@ func (r continuationRun) interrupted(t *testing.T) []string {
 	return turns
 }
 
-func isOriginalLimit(t *testing.T, err error) {
+func isOriginalLimit(t *testing.T, r continuationRun) {
 	t.Helper()
-	if !errors.Is(err, codexturn.ErrResponseMessageLimit) || err.Error() != "Codex failed: "+codexturn.ErrResponseMessageLimit.Error() {
-		t.Fatalf("expected the original message-limit error, got %v", err)
+	failure := r.result.Error
+	if r.err != nil || r.result.Status != "failed" || failure == nil || failure.Code != "PROVIDER_INCOMPLETE" || failure.Message != "Codex failed: "+codexturn.ErrResponseMessageLimit.Error() {
+		t.Fatalf("expected the original message-limit failure, got %v %+v", r.err, failure)
 	}
 }
 
@@ -162,8 +163,8 @@ func TestCodexMaxMessagesContinuationFailureReturnsOriginalError(t *testing.T) {
 	for _, scenario := range []string{"message-limit-continue-limit", "message-limit-continue-failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			r := runContinuation(t, context.Background(), t.TempDir(), scenario, true, "")
-			isOriginalLimit(t, r.err)
-			if strings.Contains(r.err.Error(), "private") {
+			isOriginalLimit(t, r)
+			if strings.Contains(r.result.Error.Message, "private") {
 				t.Fatal("raw upstream diagnostics leaked")
 			}
 			if !reflect.DeepEqual(r.statuses, []string{"provider_continuing", "provider_failed"}) {
@@ -182,7 +183,7 @@ func TestCodexMaxMessagesContinuationFailureReturnsOriginalError(t *testing.T) {
 
 func TestCodexMaxMessagesContinuationDisabledKeepsSingleTurn(t *testing.T) {
 	r := runContinuation(t, context.Background(), t.TempDir(), "message-limit-continue-success", false, "")
-	isOriginalLimit(t, r.err)
+	isOriginalLimit(t, r)
 	if !reflect.DeepEqual(r.statuses, []string{"provider_failed"}) {
 		t.Fatalf("unexpected status events: %v", r.statuses)
 	}
@@ -195,7 +196,7 @@ func TestCodexMaxMessagesContinuationRequiresSettledTurn(t *testing.T) {
 	// The fake app-server never confirms the stopped turn ended. A second turn
 	// must not start on a possibly active thread.
 	r := runContinuation(t, context.Background(), t.TempDir(), "message-limit-ignore", true, "")
-	isOriginalLimit(t, r.err)
+	isOriginalLimit(t, r)
 	if !reflect.DeepEqual(r.statuses, []string{"provider_failed"}) {
 		t.Fatalf("unexpected status events: %v", r.statuses)
 	}

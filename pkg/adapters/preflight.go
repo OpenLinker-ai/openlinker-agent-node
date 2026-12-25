@@ -3,96 +3,93 @@ package adapters
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strings"
 
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/provideroutput"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentsandbox"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providerpreflight"
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 )
 
 const MinimumCodexVersion = providerpreflight.MinimumCodexVersion
 const MinimumClaudeVersion = providerpreflight.MinimumClaudeVersion
 
+type isolationMinimum struct{ client, version, hole string }
+
+var systemNames = map[string]string{"darwin": "macOS", "linux": "Linux"}
+
+var isolationMinimums = map[string]map[string]isolationMinimum{
+	"darwin": {
+		"codex":  {client: "Codex", version: "0.156.0", hole: "leaves shared temporary files open to every task"},
+		"claude": {client: "Claude Code", version: "2.1.323", hole: "lets every task read the start arguments and environment of other programs"},
+	},
+	"linux": {
+		"claude": {client: "Claude Code", version: "2.1.323", hole: "runs programs named by a Git repository that an earlier task left in its workspace, outside of the sandbox"},
+	},
+}
+
 func CheckProviderCLI(ctx context.Context, c ProviderConfig) (string, error) {
+	if c.Provider == "acp" {
+		return checkAgentProgram(ctx, c)
+	}
 	return providerpreflight.Check(ctx, providerpreflight.Config{Provider: c.Provider, Bin: c.Bin, Env: c.Env})
 }
 
-func checkNativeToolSandbox(ctx context.Context, c ProviderConfig) error {
-	env, err := nativeClientEnvironment(c)
+func checkNativeToolSandbox(ctx context.Context, c ProviderConfig) (limitations []string, err error) {
+	if c.Provider == "acp" {
+		if err := agentsandbox.Available(ctx); err != nil {
+			return nil, err
+		}
+		if _, err := CheckProviderCLI(ctx, c); err != nil {
+			return nil, err
+		}
+		return enforceToolSandbox(ctx, c)
+	}
+	c, err = withNativeClientEnvironment(c)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c.Env = env
-	if _, err = CheckProviderCLI(ctx, c); err != nil {
-		return err
-	}
-	s, err := sessionsandbox.OpenClient(ctx, c.SessionIsolation, sessionsandbox.Scope("host-client-preflight", c.Provider))
+	version, err := CheckProviderCLI(ctx, c)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer s.Close()
-	c.sandbox, c.Workspace = s, s.Workspace()
-	c.toolPolicy, err = newNativeToolPolicy(c, s)
-	if err != nil {
-		return err
+	if err := requireIsolationVersion(c.Provider, runtime.GOOS, version); err != nil {
+		return nil, err
 	}
-	bin := c.Bin
-	if bin == "" {
-		bin = c.Provider
+	if err := checkSandboxDependencies(ctx, c.Provider); err != nil {
+		return nil, err
 	}
-	if c.Provider == "codex" && runtime.GOOS == "darwin" {
-		args := append([]string(nil), c.toolPolicy.codex...)
-		args = append(args, "sandbox", "-P", "openlinker_session", "-C", s.Workspace(), "--", "/bin/sh", "-c",
-			`if cat "$1" >/dev/null 2>&1; then exit 91; fi; printf verified > "$2"; test "$(cat "$2")" = verified`, "probe", s.PolicyPath(), filepath.Join(s.Workspace(), "probe"))
-		if err = nativeHostCommand(ctx, c, bin, args).Run(); err != nil {
-			return errors.New("Codex tool sandbox enforcement probe failed; no unsandboxed fallback")
+	return enforceToolSandbox(ctx, c)
+}
+
+func requireIsolationVersion(provider, system, version string) error {
+	minimum, known := isolationMinimums[system][provider]
+	if !known || providerpreflight.AtLeast(version, minimum.version) {
+		return nil
+	}
+	return fmt.Errorf("native session isolation on %s requires %s %s or newer because %s %s %s; upgrade %s and start the Node again",
+		systemNames[system], minimum.client, minimum.version, minimum.client, version, minimum.hole, minimum.client)
+}
+
+func checkSandboxDependencies(ctx context.Context, provider string) error {
+	if runtime.GOOS == "darwin" {
+		if _, err := exec.LookPath("sandbox-exec"); err != nil {
+			return errors.New("native session isolation requires macOS sandbox-exec")
 		}
 		return nil
 	}
-	if runtime.GOOS == "linux" {
-		deps := []string{"bwrap"}
-		if c.Provider == "claude" {
-			deps = append(deps, "socat", "rg")
-		}
-		for _, dep := range deps {
-			if _, err = exec.LookPath(dep); err != nil {
-				return errors.New("native sandbox OS dependencies are missing")
-			}
-		}
-		cmd := exec.CommandContext(ctx, "bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true")
-		if err = cmd.Run(); err != nil {
-			return errors.New("native sandbox requires working unprivileged user/network/PID namespaces")
-		}
-		if c.Provider == "codex" {
-			return nil
+	dependencies := []string{"bwrap"}
+	if provider == "claude" {
+		dependencies = append(dependencies, "socat", "rg")
+	}
+	for _, dependency := range dependencies {
+		if _, err := exec.LookPath(dependency); err != nil {
+			return fmt.Errorf("native session isolation requires %s; install it and start the Node again", dependency)
 		}
 	}
-	// Claude owns sandbox initialization and rejects unavailable backends with
-	// failIfUnavailable before running a task. Check the CLI surface and OS
-	// prerequisites without calling a model or touching login state.
-	probeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	probe := nativeHostCommand(probeCtx, c, bin, []string{"--help"})
-	stdout, stderr := provideroutput.NewLimitedBuffer(cancel), provideroutput.NewLimitedBuffer(cancel)
-	probe.Stdout, probe.Stderr = stdout, stderr
-	if err = probe.Run(); err != nil {
-		return errors.New("Claude native sandbox capability probe failed")
-	}
-	if err = provideroutput.LimitError("Claude", stdout, stderr); err != nil {
-		return err
-	}
-	for _, flag := range []string{"--restricted", "--safe-mode", "--settings", "--permission-prompts", "--tools"} {
-		if !strings.Contains(stdout.String(), flag) {
-			return errors.New("Claude lacks required host-auth sandbox capabilities")
-		}
-	}
-	if runtime.GOOS == "darwin" {
-		if _, err = exec.LookPath("sandbox-exec"); err != nil {
-			return errors.New("Claude native sandbox requires macOS sandbox-exec")
-		}
+	probe := exec.CommandContext(ctx, "bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true")
+	if err := probe.Run(); err != nil {
+		return errors.New("native sandbox requires working unprivileged user/network/PID namespaces")
 	}
 	return nil
 }

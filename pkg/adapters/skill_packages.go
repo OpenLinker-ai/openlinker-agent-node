@@ -23,7 +23,13 @@ func loadSkillPackages(ctx context.Context, run RunContext, provider, workspace 
 		}
 		return skillpackages.CheckCommands(ctx, names, environment, workspace, allow)
 	}
-	loaded, err := skillpackages.Load(ctx, skillpackages.Request{Snapshot: run.PackageSnapshot, AgentID: run.AgentID, Trusted: run.Authority != nil, Emit: run.Emit, CheckCommands: check}, provider, workspace, skillpackages.Cache{})
+	request := skillpackages.Request{Snapshot: run.PackageSnapshot, AgentID: run.AgentID, Trusted: run.Authority != nil, Emit: run.Emit, CheckCommands: check}
+	if config.sandbox != nil {
+		request.WithoutGit = true
+		request.Repair = func() error { return config.sandbox.RemoveFromWorkspace(skillpackages.DirectoryName) }
+		request.OpenWorkspace = config.sandbox.OpenWorkspace
+	}
+	loaded, err := skillpackages.Load(ctx, request, provider, workspace, skillpackages.Cache{})
 	if err != nil {
 		return run, err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -109,4 +110,39 @@ func assertEffectiveIdentity(env []string) error {
 		}
 	}
 	return nil
+}
+
+func TestCodexPolicyDeniesSharedTemporaryStorageOnMacOS(t *testing.T) {
+	p, closeSession, err := prepareIsolatedSession(context.Background(), isolationConfig(t, "codex"), isolationRun("shared-temp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSession()
+	policy := strings.Join(p.toolPolicy.codex, "\n")
+	for _, root := range []string{"/private/tmp", "/private/var/tmp"} {
+		if got, want := strings.Contains(policy, jsonString(root)+`="none"`), runtime.GOOS == "darwin"; got != want {
+			t.Fatalf("rule for %s present=%v, want %v: %s", root, got, want, policy)
+		}
+	}
+	for _, path := range []string{p.sandbox.Workspace(), p.sandbox.Temp()} {
+		if !strings.Contains(policy, jsonString(path)+`="write"`) {
+			t.Fatalf("the session lost its own writable path %s", path)
+		}
+	}
+}
+
+func TestCodexPolicyLeavesDevicesToTheLinuxSandbox(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only the Linux sandbox mounts its own devices")
+	}
+	p, closeSession, err := prepareIsolatedSession(context.Background(), isolationConfig(t, "codex"), isolationRun("devices"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSession()
+	for path := range p.toolPolicy.codexFilesystem {
+		if strings.HasPrefix(path, "/dev/") {
+			t.Fatalf("a read-only remount of %s makes the device unusable", path)
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,15 +30,7 @@ func TestNativeIsolationConfigurationReachesBothProductionAdapters(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var native *NativeAdapter
-		switch a := adapter.(type) {
-		case *CodexAdapter:
-			native = a.native()
-		case *NativeAdapter:
-			native = a
-		default:
-			t.Fatalf("unexpected adapter %T", adapter)
-		}
+		native := nativeAdapterOf(t, adapter)
 		if !native.Config.SessionIsolation.Enabled() || native.Config.SessionIsolation.Namespace != "https://core.example" || !native.Config.SessionReuse || native.Config.SessionIsolation.TempRoot != values["OPENLINKER_AGENT_NODE_SESSION_TEMP_ROOT"] {
 			t.Fatal("isolation settings lost")
 		}
@@ -50,6 +43,58 @@ func TestNativeIsolationConfigurationReachesBothProductionAdapters(t *testing.T)
 			t.Fatalf("missing authentication home accepted: %v", err)
 		}
 	}
+}
+
+func TestIsolationKnowsTheSecretsOfTheNode(t *testing.T) {
+	t.Chdir(t.TempDir())
+	directory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("secret", []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[string][]string{
+		"codex":  {"OPENLINKER_AGENT_TOKEN_FILE", "OPENLINKER_AGENT_NODE_MTLS_KEY_FILE"},
+		"claude": {"OPENLINKER_AGENT_TOKEN_FILE", "OPENLINKER_AGENT_NODE_MTLS_KEY_FILE", "ANTHROPIC_API_KEY_FILE"},
+		"acp":    {"OPENLINKER_AGENT_TOKEN_FILE", "OPENLINKER_AGENT_NODE_MTLS_KEY_FILE", "OPENLINKER_AGENT_NODE_ACP_API_KEY_FILE"},
+	}
+	for provider, files := range settings {
+		for _, setting := range append(files, "OPENLINKER_AGENT_NODE_DATA_DIR") {
+			for given, want := range map[string]string{"secret": filepath.Join(directory, "secret"), " " + filepath.Join(directory, "secret") + " ": filepath.Join(directory, "secret")} {
+				values := isolationValues(t, provider)
+				if provider == "acp" {
+					delete(values, "OPENLINKER_AGENT_NODE_SESSION_NETWORK_DOMAINS")
+					values["OPENLINKER_AGENT_NODE_ACP_AGENT"] = "gemini"
+				}
+				values[setting] = given
+				node, err := NewFromLookup(func(name string) string { return values[name] })
+				if err != nil {
+					t.Fatalf("%s with %s=%q: %v", provider, setting, given, err)
+				}
+				isolation := nativeAdapterOf(t, node.Adapter).Config.SessionIsolation
+				if setting == "OPENLINKER_AGENT_NODE_DATA_DIR" {
+					if isolation.DataDir != want {
+						t.Errorf("%s protects the data directory %q, want %q", provider, isolation.DataDir, want)
+					}
+				} else if !slices.Contains(isolation.PrivatePaths, want) {
+					t.Errorf("%s does not protect the file in %s: %v", provider, setting, isolation.PrivatePaths)
+				}
+			}
+		}
+	}
+}
+
+func nativeAdapterOf(t *testing.T, adapter Adapter) *NativeAdapter {
+	t.Helper()
+	switch found := adapter.(type) {
+	case *CodexAdapter:
+		return found.native()
+	case *NativeAdapter:
+		return found
+	}
+	t.Fatalf("unexpected adapter %T", adapter)
+	return nil
 }
 
 func TestNativeIsolationRejectsIgnoredOptionsAndMockBypass(t *testing.T) {

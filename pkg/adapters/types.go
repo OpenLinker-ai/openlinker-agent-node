@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/acpagent"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/skillpackages"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
@@ -22,7 +23,12 @@ type ProviderConfig struct {
 	HostAuthConcurrency     string
 	HostAuthWaitStatusEvent bool
 	sandbox                 *sessionsandbox.Session
+	seller                  *ProviderConfig
+	guard                   *sessionsandbox.Guard
 	toolPolicy              *nativeToolPolicy
+	runtimeReadPaths        []string
+	codexGatewayKey         string
+	withheldKeys            []string
 	DelegationTargets       []string
 	DelegationProxyBin      string
 	DelegationBrokerRoot    string
@@ -68,6 +74,11 @@ type ProviderConfig struct {
 	// CodexContinueOnMaxMessages sends one fixed follow-up turn on the same
 	// native thread when a turn stops at the upstream max_messages limit.
 	CodexContinueOnMaxMessages bool
+
+	ACPAgent            *acpagent.Definition
+	ACPAPIKey           string
+	ACPBaseURL          string
+	ACPMaxModelRequests int64
 }
 
 type ConversationContext struct {
@@ -134,8 +145,13 @@ func NewProvider(config ProviderConfig) (Provider, error) {
 		provider = CodexProvider{Config: config}
 	case "claude":
 		provider = ClaudeProvider{Config: config}
+	case "acp":
+		if err := validateAgentSettings(config); err != nil {
+			return nil, err
+		}
+		provider = ACPProvider{Config: config}
 	default:
-		return nil, fmt.Errorf("provider must be codex or claude")
+		return nil, fmt.Errorf("provider must be codex, claude or acp")
 	}
 	switch strings.ToLower(strings.TrimSpace(config.ExecutionProfile)) {
 	case "", "standard":

@@ -3,10 +3,12 @@ package adapters
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/codexturn"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providertest"
+	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
 const fixtureThread = providertest.FixtureThread
@@ -35,9 +37,16 @@ func runCodexFixture(ctx context.Context, c providertest.CodexConfig, input any,
 	if sessionKey != "" {
 		run.Conversation = &ConversationContext{SessionKey: sessionKey}
 	}
-	_, err := (CodexProvider{Config: config}).Run(ctx, sessionTestRun(run))
+	result, err := (CodexProvider{Config: config}).Run(ctx, sessionTestRun(run))
+	if err == nil && result.Error != nil {
+		return reportedFailure(*result.Error)
+	}
 	return err
 }
+
+type reportedFailure openlinker.RuntimeHandlerError
+
+func (failure reportedFailure) Error() string { return failure.Code + ": " + failure.Message }
 
 func TestCodexRPCDrainsShutdownBeforeWaiting(t *testing.T) {
 	providertest.CodexRPCDrainsShutdownBeforeWaiting(t, func(ctx context.Context, bin, dir string) (string, error) {
@@ -85,5 +94,8 @@ func TestCodexRPCMessageLimitStops(t *testing.T) {
 	}, func(err error) bool { return errors.Is(err, codexturn.ErrResponseMessageLimit) })
 }
 func TestCodexRPCMessageLimitPreservesSession(t *testing.T) {
-	providertest.CodexRPCMessageLimitPreservesSession(t, runCodexFixture, func(err error) bool { return errors.Is(err, codexturn.ErrResponseMessageLimit) })
+	providertest.CodexRPCMessageLimitPreservesSession(t, runCodexFixture, func(err error) bool {
+		var failure reportedFailure
+		return errors.As(err, &failure) && failure.Code == "PROVIDER_INCOMPLETE" && strings.Contains(failure.Message, "max_messages")
+	})
 }

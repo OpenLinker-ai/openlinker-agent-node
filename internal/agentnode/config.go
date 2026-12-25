@@ -63,13 +63,17 @@ func NewFromLookup(get EnvLookup) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	token, err := AgentTokenFromEnv(get)
+	if err != nil {
+		return nil, err
+	}
 	return &Node{
 		OpenLinkerURL:     strings.TrimSpace(get("OPENLINKER_URL")),
 		RuntimeURL:        strings.TrimSpace(get("OPENLINKER_RUNTIME_URL")),
 		Transport:         strings.ToLower(strings.TrimSpace(defaultString(get("OPENLINKER_AGENT_NODE_TRANSPORT"), string(openlinker.RuntimeTransportAuto)))),
 		NodeID:            strings.TrimSpace(get("OPENLINKER_NODE_ID")),
 		AgentID:           strings.TrimSpace(get("OPENLINKER_AGENT_ID")),
-		AgentToken:        strings.TrimSpace(get("OPENLINKER_AGENT_TOKEN")),
+		AgentToken:        token,
 		DataDir:           strings.TrimSpace(get(DataDirEnvironment)),
 		MTLSCertFile:      strings.TrimSpace(get("OPENLINKER_AGENT_NODE_MTLS_CERT_FILE")),
 		MTLSKeyFile:       strings.TrimSpace(get("OPENLINKER_AGENT_NODE_MTLS_KEY_FILE")),
@@ -289,8 +293,10 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			SessionStore:         get("OPENLINKER_AGENT_NODE_CODEX_SESSION_STORE"),
 			EnvAllowlist:         envAllowlist, ContinueOnMaxMessages: continueOnMaxMessages,
 		}, nil
+	case "acp":
+		return acpAdapterFromEnv(get, authConcurrency, authWaitEvent, envAllowlist)
 	case "module":
-		return nil, fmt.Errorf("module adapter is not supported by the Go agent node; use http, command, openclaw, a2a, codex, or claude")
+		return nil, fmt.Errorf("module adapter is not supported by the Go agent node; use http, command, openclaw, a2a, codex, claude, or acp")
 	default:
 		return nil, fmt.Errorf("unsupported OPENLINKER_AGENT_NODE_ADAPTER=%s", mode)
 	}
@@ -382,6 +388,9 @@ func inferAdapterMode(get EnvLookup) string {
 	}
 	if get("OPENLINKER_AGENT_NODE_CODEX_WORKSPACE") != "" || get("OPENLINKER_AGENT_NODE_CODEX_BIN") != "" {
 		return "codex"
+	}
+	if get(acpAgentSetting) != "" || get(acpAgentFileSetting) != "" {
+		return "acp"
 	}
 	return "http"
 }

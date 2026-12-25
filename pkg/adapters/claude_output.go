@@ -23,12 +23,15 @@ type claudeResultStream struct {
 	observer    *providerstream.Observer
 	authFailure string
 	authRetries int
+	report      claudeReport
 	mu          sync.Mutex
 	started     bool
 	silent      bool
 	stopped     bool
 	timers      []*time.Timer
 }
+
+type claudeReport struct{ kind, text string }
 
 type claudeStreamSignal struct {
 	Type    string          `json:"type"`
@@ -168,7 +171,7 @@ func (s *claudeResultStream) Write(p []byte) (int, error) {
 			chunk = p[:end]
 		}
 		if len(s.pending)+len(chunk) > maxProviderOutputBytes {
-			return 0, s.fail(errors.New("Claude JSONL record exceeds 4 MiB limit"))
+			return 0, s.fail(errors.New("Claude Code sent a message above the 4 MiB limit"))
 		}
 		s.pending = append(s.pending, chunk...)
 		if end < 0 {
@@ -187,7 +190,7 @@ func (s *claudeResultStream) consume() error {
 	if len(line) > 0 {
 		var event claudeResponse
 		if json.Unmarshal(line, &event) != nil {
-			return s.fail(errors.New("Claude returned invalid JSONL output"))
+			return s.fail(errors.New("Claude Code sent output that is not a message"))
 		}
 		if event.Type == "result" {
 			s.result, s.found = event, true
@@ -210,7 +213,13 @@ func (s *claudeResultStream) consume() error {
 
 func (s *claudeResultStream) observeSignal(line []byte) {
 	var signal claudeStreamSignal
-	if json.Unmarshal(line, &signal) != nil || signal.errorKind() != "authentication_failed" {
+	if json.Unmarshal(line, &signal) != nil {
+		return
+	}
+	if signal.Type == "assistant" {
+		s.report = claudeReport{kind: signal.errorKind(), text: signal.text()}
+	}
+	if signal.errorKind() != "authentication_failed" {
 		return
 	}
 	switch {

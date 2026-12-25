@@ -19,10 +19,14 @@ const MaxDiagnosticBytes = 64 << 10
 
 // Tail retains the latest diagnostic bytes without stopping a verbose process.
 // Its zero value is ready for use; callers own model-facing error redaction.
-type Tail struct{ data []byte }
+type Tail struct {
+	data []byte
+	cut  bool
+}
 
 func (tail *Tail) Write(value []byte) (int, error) {
 	n := len(value)
+	tail.cut = tail.cut || len(tail.data)+n > MaxDiagnosticBytes
 	if n >= MaxDiagnosticBytes {
 		tail.data = append(tail.data[:0], value[n-MaxDiagnosticBytes:]...)
 	} else {
@@ -36,6 +40,17 @@ func (tail *Tail) Write(value []byte) (int, error) {
 }
 
 func (tail *Tail) String() string { return string(tail.data) }
+
+func (tail *Tail) WholeLines() string {
+	if !tail.cut {
+		return tail.String()
+	}
+	end := bytes.IndexAny(tail.data, "\r\n")
+	if end < 0 {
+		return ""
+	}
+	return string(tail.data[end+1:])
+}
 
 // ErrTooLarge reports a write exceeding a LimitedBuffer's byte limit.
 var ErrTooLarge = errors.New("provider output exceeded limit")

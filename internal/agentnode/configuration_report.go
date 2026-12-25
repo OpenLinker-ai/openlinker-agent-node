@@ -2,9 +2,12 @@ package agentnode
 
 import (
 	"encoding/json"
+	"runtime"
 	"strings"
+	"time"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 )
 
 // ConfigurationReport is an allowlisted policy summary. It deliberately omits
@@ -15,25 +18,48 @@ type ConfigurationReport struct {
 	Scope             string              `json:"scope"`
 	ProviderPreflight string              `json:"provider_preflight"`
 	Capacity          int64               `json:"capacity"`
+	RuntimeFeatures   []string            `json:"runtime_features"`
 	Native            *NativePolicyReport `json:"native,omitempty"`
 	Warnings          []string            `json:"warnings,omitempty"`
 }
 
 type NativePolicyReport struct {
 	Provider            string `json:"provider"`
-	WebSearch           bool   `json:"web_search"`
+	Agent               string `json:"agent,omitempty"`
+	WebSearch           *bool  `json:"web_search,omitempty"`
 	SessionIsolation    string `json:"session_isolation"`
 	SessionReuse        bool   `json:"session_reuse"`
+	Permission          string `json:"permission,omitempty"`
+	MaxModelRequests    *int64 `json:"max_model_requests,omitempty"`
 	HostAuthConcurrency string `json:"host_auth_concurrency,omitempty"`
 	Mock                bool   `json:"mock"`
+
+	SessionLimits *SessionLimitsReport `json:"session_limits,omitempty"`
 
 	// Reported only when enabled, so existing reports keep their shape.
 	CodexContinueOnMaxMessages bool `json:"codex_continue_on_max_messages,omitempty"`
 	HostAuthWaitStatusEvent    bool `json:"host_auth_wait_status_event,omitempty"`
 }
 
+type SessionLimitsReport struct {
+	MaxFileMB     uint64 `json:"max_file_mb"`
+	MaxDiskMB     uint64 `json:"max_disk_mb"`
+	MaxMemoryMB   uint64 `json:"max_memory_mb"`
+	MaxProcesses  int    `json:"max_processes"`
+	MinFreeDiskMB uint64 `json:"min_free_disk_mb"`
+	RetentionDays int    `json:"retention_days"`
+}
+
+func sessionLimitsReport(config sessionsandbox.Config) *SessionLimitsReport {
+	return &SessionLimitsReport{
+		MaxFileMB: config.Limits.MaxFileBytes >> 20, MaxDiskMB: config.Limits.MaxDiskBytes >> 20,
+		MaxMemoryMB: config.Limits.MaxMemoryBytes >> 20, MaxProcesses: config.Limits.MaxProcesses,
+		MinFreeDiskMB: config.Limits.MinFreeDiskBytes >> 20, RetentionDays: int(config.Retention / (24 * time.Hour)),
+	}
+}
+
 func (node *Node) ConfigurationReport() ConfigurationReport {
-	report := ConfigurationReport{Version: AgentNodeVersion, Scope: "configured_policy", ProviderPreflight: "not_run", Capacity: node.Capacity}
+	report := ConfigurationReport{Version: AgentNodeVersion, Scope: "configured_policy", ProviderPreflight: "not_run", Capacity: node.Capacity, RuntimeFeatures: node.registeredFeatures()}
 	for _, warning := range adapterConfigurationWarnings(node.Adapter) {
 		report.Warnings = append(report.Warnings, warning.code)
 	}
@@ -47,18 +73,27 @@ func (node *Node) ConfigurationReport() ConfigurationReport {
 	default:
 		return report
 	}
-	if config.Provider != "codex" && config.Provider != "claude" {
+	policy := &NativePolicyReport{Provider: config.Provider, SessionIsolation: "off", SessionReuse: config.SessionReuse, Mock: mock}
+	switch config.Provider {
+	case "codex", "claude":
+		policy.WebSearch = &config.WebSearch
+	case "acp":
+		describeAgent(policy, config)
+	default:
 		return report
 	}
-	policy := &NativePolicyReport{Provider: config.Provider, WebSearch: config.WebSearch, SessionIsolation: "off", SessionReuse: config.SessionReuse, Mock: mock}
 	policy.CodexContinueOnMaxMessages = config.Provider == "codex" && config.CodexContinueOnMaxMessages
 	if config.SessionIsolation.Enabled() {
 		policy.SessionIsolation = "native"
-		policy.HostAuthConcurrency = defaultString(config.HostAuthConcurrency, "serial")
-		policy.HostAuthWaitStatusEvent = config.HostAuthWaitStatusEvent
+		policy.SessionLimits = sessionLimitsReport(config.SessionIsolation)
+		if config.Provider != "acp" {
+			policy.HostAuthConcurrency = defaultString(config.HostAuthConcurrency, "serial")
+			policy.HostAuthWaitStatusEvent = config.HostAuthWaitStatusEvent
+		}
 		if policy.HostAuthConcurrency == "serial" && node.Capacity > 1 {
 			report.Warnings = append(report.Warnings, "serial_host_auth_capacity_gt_one")
 		}
+		report.Warnings = append(report.Warnings, clientLimitationWarnings(config, runtime.GOOS)...)
 	} else {
 		report.Warnings = append(report.Warnings, "native_isolation_disabled")
 	}
@@ -67,6 +102,24 @@ func (node *Node) ConfigurationReport() ConfigurationReport {
 	}
 	report.Native = policy
 	return report
+}
+
+func clientLimitationWarnings(config agentexec.ProviderConfig, system string) []string {
+	if config.Provider == "codex" && system == "darwin" && config.SessionIsolation.Enabled() {
+		return []string{"codex_programs_visible_on_macos"}
+	}
+	return nil
+}
+
+func describeAgent(policy *NativePolicyReport, config agentexec.ProviderConfig) {
+	if config.ACPAgent != nil {
+		policy.Agent = config.ACPAgent.ID
+	}
+	if config.SessionIsolation.Enabled() {
+		policy.MaxModelRequests = &config.ACPMaxModelRequests
+	} else {
+		policy.Permission = defaultString(config.Permission, "reject")
+	}
 }
 
 func (node *Node) logConfigurationReport() {
@@ -138,5 +191,27 @@ func (node *Node) logAdapterConfigurationWarnings() {
 			"openlinker agent node configuration warning (%s): %s is not set; every Run will fail until it is configured",
 			warning.code, warning.variable,
 		)
+	}
+}
+
+func (node *Node) logIsolationLimitations() {
+	adapter, ok := node.Adapter.(interface{ IsolationLimitations() []string })
+	if !ok || node.Logger == nil {
+		return
+	}
+	if limitations := adapter.IsolationLimitations(); len(limitations) > 0 {
+		node.Logger.Printf("openlinker agent node isolation warning: the installed client cannot hide everything from the tasks it runs: %s. "+
+			"Run this Node under a dedicated operating-system account, and keep secrets of other programs out of their start arguments, environment and service settings",
+			strings.Join(limitations, "; "))
+	}
+}
+
+func (node *Node) logUncheckedLogin() {
+	adapter, ok := node.Adapter.(interface{ UncheckedLogin() string })
+	if !ok || node.Logger == nil {
+		return
+	}
+	if agent := adapter.UncheckedLogin(); agent != "" {
+		node.Logger.Printf("openlinker agent node notice: the login of %s was not checked, because that could use its model account; if the login is missing, tasks fail with PROVIDER_AUTH_FAILED", agent)
 	}
 }

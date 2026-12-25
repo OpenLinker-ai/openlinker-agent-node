@@ -184,7 +184,9 @@ running Node reported). `status.json` and the install markers hold a phase, a
 process id and one of a fixed set of reason codes, never error text or
 configuration values; the detail is in the service log. `service.env` can
 contain the long-lived Agent Token and model API keys: keep it private and
-treat backups of it as secrets. The directory that holds the service
+treat backups of it as secrets. With session isolation, commands of a task
+cannot read the service directories, and Node does not start when
+`SESSION_READ_PATHS` would open them. The directory that holds the service
 directories also holds `.lock`, the service-management lock.
 
 ### macOS
@@ -309,7 +311,7 @@ A record of the run (versions, the names of the configured settings without
 their values, observed events, the service manager's own answers, the exit
 status and result of each process inspection and the final states) is written
 to `OPENLINKER_TEST_SERVICE_EVIDENCE_DIR` and uploaded as the
-`service-acceptance-<os>` artifact. It checks, first against a fake service
+`service-acceptance-<os>-<clients>` artifact. It checks, first against a fake service
 manager and then against the real one:
 
 - install, and one Run through the real provider client from the service

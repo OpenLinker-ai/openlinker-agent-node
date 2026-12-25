@@ -61,3 +61,49 @@ func TestCodexRuntimeGrantsOnlyValidatedCode(t *testing.T) {
 		t.Fatal("accepted non-symlink helper")
 	}
 }
+
+func TestCodexRuntimeGrantsFollowTheHelperDirectoryLayout(t *testing.T) {
+	code := filepath.Join(t.TempDir(), "client")
+	if err := os.WriteFile(code, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, layout := range [][]string{{"arg0"}, {"arg0-linux"}, {"arg0", "arg0-linux"}} {
+		config := t.TempDir()
+		want := map[string]string{":minimal": "read", resolved: "read"}
+		for _, name := range layout {
+			directory := filepath.Join(config, "tmp", name, "codex-arg0fixture")
+			if err := os.MkdirAll(directory, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(code, filepath.Join(directory, "codex-linux-sandbox")); err != nil {
+				t.Fatal(err)
+			}
+			want[directory] = "read"
+		}
+		if err := os.Mkdir(filepath.Join(config, "tmp", "plugins"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		overrides := map[string]json.RawMessage{}
+		if err := codexRuntimeFileGrants([]string{"CODEX_HOME=" + config}, map[string]string{":minimal": "read"}, overrides); err != nil {
+			t.Fatalf("%v: %v", layout, err)
+		}
+		var got map[string]string
+		if err := json.Unmarshal(overrides["permissions.openlinker_session.filesystem"], &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v: grants %#v, want %#v (%v)", layout, got, want, err)
+		}
+	}
+	linked := t.TempDir()
+	if err := os.Mkdir(filepath.Join(linked, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(linked, "tmp", "arg0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := codexRuntimeFileGrants([]string{"CODEX_HOME=" + linked}, nil, map[string]json.RawMessage{}); err == nil {
+		t.Fatal("followed a linked helper directory")
+	}
+}

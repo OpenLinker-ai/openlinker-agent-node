@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -265,6 +266,21 @@ func TestNativeSkillPrerequisitesFollowConfiguredPATHAndReadPolicy(t *testing.T)
 			// with the explicitly allowed Provider path, even if the Worker PATH differs.
 			if _, err := loadSkillPackages(context.Background(), run, name, configured.Workspace, configured); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSkillsMayUseWhatCodexOpensByItself(t *testing.T) {
+	for provider, visible := range map[string]bool{"codex": runtime.GOOS == "linux", "claude": false} {
+		t.Run(provider, func(t *testing.T) {
+			prepared, closeSession, err := prepareIsolatedSession(t.Context(), isolationConfig(t, provider), isolationRun("system"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeSession()
+			if got := prepared.toolPolicy.commandVisible("/etc/passwd"); got != visible {
+				t.Fatalf("commands see /etc/passwd: %v, want %v", got, visible)
 			}
 		})
 	}

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -73,11 +75,18 @@ func (node *Node) Start(parent context.Context) (retErr error) {
 	node.lifetime, node.cancel = context.WithCancel(parent)
 	node.mu.Unlock()
 
+	var maintenance <-chan struct{}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
 		defer cancel()
 		if err := node.stopAdapters(shutdownCtx); retErr == nil && err != nil {
 			retErr = err
+		}
+		if maintenance != nil {
+			select {
+			case <-maintenance:
+			case <-shutdownCtx.Done():
+			}
 		}
 		node.mu.Lock()
 		if node.started {
@@ -91,17 +100,17 @@ func (node *Node) Start(parent context.Context) (retErr error) {
 
 	node.logConfigurationReport()
 	node.logAdapterConfigurationWarnings()
+	node.stopLeftovers(node.lifetime)
 	if adapter, ok := node.Adapter.(interface{ Preflight(context.Context) error }); ok {
 		if err := adapter.Preflight(node.lifetime); err != nil {
 			return err
 		}
 	}
-	var features []string
-	if adapter, ok := node.Adapter.(interface{ RuntimeFeatures() []string }); ok {
-		features = adapter.RuntimeFeatures()
-	}
+	node.logIsolationLimitations()
+	node.logUncheckedLogin()
+	maintenance = node.maintainSessions(node.lifetime)
 	worker, err := openlinker.NewRuntimeWorker(openlinker.RuntimeWorkerConfig{
-		OptionalFeatures: features,
+		OptionalFeatures: node.optionalFeatures(),
 		PlatformURL:      node.OpenLinkerURL,
 		RuntimeURL:       node.RuntimeURL,
 		Transport:        openlinker.RuntimeTransportMode(node.Transport),
@@ -157,7 +166,33 @@ func (node *Node) Start(parent context.Context) (retErr error) {
 	node.mu.Lock()
 	node.worker = worker
 	node.mu.Unlock()
-	return worker.Start(node.lifetime)
+	return node.explainRefusal(worker.Start(node.lifetime))
+}
+
+func (node *Node) optionalFeatures() []string {
+	if adapter, ok := node.Adapter.(interface{ RuntimeFeatures() []string }); ok {
+		return adapter.RuntimeFeatures()
+	}
+	return nil
+}
+
+func (node *Node) registeredFeatures() []string {
+	features := append(openlinker.RuntimeRequiredFeatures(), node.optionalFeatures()...)
+	slices.Sort(features)
+	return features
+}
+
+func (node *Node) explainRefusal(err error) error {
+	if err == nil || !registrationMismatch(err.Error()) {
+		return err
+	}
+	return fmt.Errorf("OpenLinker refused this Node because its version or capabilities differ from the ones it registered with. It now reports %s with %s. "+
+		"Go back to the earlier version and settings, or follow docs/controlled-upgrade.md: %w", AgentNodeVersion, strings.Join(node.registeredFeatures(), ", "), err)
+}
+
+func registrationMismatch(text string) bool {
+	return strings.Contains(text, string(openlinker.RuntimeRejectClientUpgradeRequired)) ||
+		strings.Contains(text, fmt.Sprintf("websocket: close %d", openlinker.RuntimeWSCloseClientUpgradeRequired))
 }
 
 func (node *Node) readyCallback() func(openlinker.RuntimeReadyPayload) {
@@ -311,6 +346,9 @@ func (handler runtimeAdapterHandler) Handle(
 
 	raw, err := handler.node.Adapter.Run(ctx, assignment.Input, runCtx)
 	if err != nil {
+		if agentexec.IsCleanupFailure(err) && handler.node.Logger != nil {
+			handler.node.Logger.Printf("native process cleanup failed for Run %s: %v", assignment.RunID, err)
+		}
 		adapterErr := normalizeAgentError(err)
 		return openlinker.RuntimeResult{
 			Status: "failed",

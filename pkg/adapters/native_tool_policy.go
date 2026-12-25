@@ -9,12 +9,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/internal/sandboxprobe"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providerprocess"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 )
+
+var sharedTemporaryRoots = []string{"/private/tmp", "/private/var/tmp"}
 
 // Native clients are trusted credential owners. Only their model-controlled
 // tools run inside the client's OS sandbox; Node never parses login tokens.
@@ -47,7 +51,7 @@ func nativeClientEnvironment(c ProviderConfig) ([]string, error) {
 	for _, k := range []string{"HOME", "PATH", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE"} {
 		allowed[k] = true
 	}
-	keys := []string{"CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_CA_CERTIFICATE"}
+	keys := append([]string{"CODEX_HOME", "CODEX_CA_CERTIFICATE"}, codexKeyVariables(runtime.GOOS, c.CodexBaseURL != "")...)
 	if c.Provider == "claude" {
 		keys = []string{"CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NODE_EXTRA_CA_CERTS"}
 	}
@@ -83,6 +87,40 @@ func nativeClientEnvironment(c ProviderConfig) ([]string, error) {
 	return environmentMap(values), nil
 }
 
+func codexKeyVariables(system string, gateway bool) []string {
+	switch {
+	case system == "darwin":
+		return nil
+	case gateway:
+		return []string{"OPENAI_API_KEY"}
+	default:
+		return []string{"CODEX_API_KEY", "OPENAI_API_KEY"}
+	}
+}
+
+func withNativeClientEnvironment(c ProviderConfig) (ProviderConfig, error) {
+	environment, err := nativeClientEnvironment(c)
+	if err != nil {
+		return c, err
+	}
+	if c.Provider == "codex" {
+		configured := hostEnvironment(c)
+		if c.CodexBaseURL != "" {
+			if c.codexGatewayKey = environmentValue(configured, "CODEX_API_KEY"); strings.ContainsAny(c.codexGatewayKey, "\r\n\x00") {
+				return c, errors.New("invalid native client environment")
+			}
+		} else {
+			for _, name := range []string{"CODEX_API_KEY", "OPENAI_API_KEY"} {
+				if environmentValue(configured, name) != "" && environmentValue(environment, name) == "" {
+					c.withheldKeys = append(c.withheldKeys, name)
+				}
+			}
+		}
+	}
+	c.Env = environment
+	return c, nil
+}
+
 func environmentMap(values map[string]string) []string {
 	out := make([]string, 0, len(values))
 	for k, v := range values {
@@ -108,6 +146,39 @@ func nativeHostPaths(env []string) []string {
 	return paths
 }
 
+func protectedPaths(c ProviderConfig, environment []string) []string {
+	return slices.Concat(nativeHostPaths(environment), c.SessionIsolation.PrivatePaths, []string{c.SessionIsolation.Root, c.SessionIsolation.TempRoot})
+}
+
+func codexSystemDirectories(system string) []string {
+	if system == "darwin" {
+		return []string{"/etc", "/usr/share", "/usr/local/lib", "/opt/homebrew/lib", "/Library/Preferences", "/Applications"}
+	}
+	return []string{"/usr", "/etc", "/nix/store", "/run/current-system/sw"}
+}
+
+func holdDataDirectory(c sessionsandbox.Config, readable []string) bool {
+	return c.DataDir != "" && slices.ContainsFunc(readable, func(path string) bool {
+		return containsPath(canonicalProspectivePath(path), canonicalProspectivePath(c.DataDir))
+	})
+}
+
+func checkReadableDirectories(c sessionsandbox.Config, protected, readable []string) error {
+	for _, blocked := range protected {
+		if blocked == "" {
+			continue
+		}
+		blocked = canonicalProspectivePath(blocked)
+		if slices.ContainsFunc(readable, func(path string) bool { return containsPath(canonicalProspectivePath(path), blocked) }) {
+			return errors.New("logins, keys and sessions must be outside of the system and program directories that commands can read")
+		}
+	}
+	if holdDataDirectory(c, readable) {
+		return errors.New("the data directory of the Node must be outside of the system and program directories that commands can read; it holds the orders of every buyer")
+	}
+	return nil
+}
+
 // Canonicalize existing ancestors even when a credential store has not been
 // created yet, so /var aliases cannot bypass overlap checks before first login.
 func canonicalProspectivePath(p string) string {
@@ -125,19 +196,46 @@ func canonicalProspectivePath(p string) string {
 	}
 }
 
-func pathsOverlap(a, b string) bool {
-	contains := func(a, b string) bool {
-		r, e := filepath.Rel(a, b)
-		return e == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
+func containsPath(parent, child string) bool {
+	r, e := filepath.Rel(parent, child)
+	return e == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
+}
+
+func pathsOverlap(a, b string) bool { return containsPath(a, b) || containsPath(b, a) }
+
+func grantedReadPaths(c sessionsandbox.Config, protected []string) ([]string, error) {
+	shared := sharedTemporaryDirectories()
+	var granted []string
+	for _, p := range c.ReadPaths {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return nil, errors.New("SESSION_READ_PATHS must exist")
+		}
+		if slices.ContainsFunc(shared, func(temporary sandboxprobe.Secret) bool { return containsPath(r, temporary.Directory) }) {
+			return nil, errors.New("SESSION_READ_PATHS cannot expose a shared temporary directory; name the subdirectory that commands need")
+		}
+		for _, blocked := range protected {
+			if blocked == "" {
+				continue
+			}
+			blocked = canonicalProspectivePath(blocked)
+			if pathsOverlap(r, blocked) {
+				return nil, errors.New("SESSION_READ_PATHS cannot expose logins, keys or session/control directories")
+			}
+		}
+		if holdDataDirectory(c, []string{r}) {
+			return nil, errors.New("SESSION_READ_PATHS cannot expose the data directory of the Node, which holds the orders of every buyer")
+		}
+		granted = append(granted, r)
 	}
-	return contains(a, b) || contains(b, a)
+	return granted, nil
 }
 
 func newNativeToolPolicy(c ProviderConfig, s *sessionsandbox.Session) (*nativeToolPolicy, error) {
 	if c.Provider == "claude" && strings.ContainsAny(s.Workspace(), "(),") {
 		return nil, errors.New("Claude SESSION_ROOT must not contain permission-rule delimiters")
 	}
-	protected := append(nativeHostPaths(c.Env), c.SessionIsolation.Root, c.SessionIsolation.TempRoot)
+	protected := protectedPaths(c, c.Env)
 	read := []string{"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/lib", "/lib64", "/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/localtime", "/dev/null", "/dev/urandom", "/dev/random"}
 	if runtime.GOOS == "darwin" {
 		read = append(read, "/System/Library", "/usr/share/icu", "/private/var/select/sh", "/private/etc/ssl/cert.pem")
@@ -155,22 +253,12 @@ func newNativeToolPolicy(c ProviderConfig, s *sessionsandbox.Session) (*nativeTo
 			}
 		}
 	}
-	for _, p := range c.SessionIsolation.ReadPaths {
-		r, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			return nil, errors.New("SESSION_READ_PATHS must exist")
-		}
-		for _, blocked := range protected {
-			if blocked == "" {
-				continue
-			}
-			blocked = canonicalProspectivePath(blocked)
-			if pathsOverlap(r, blocked) {
-				return nil, errors.New("SESSION_READ_PATHS cannot expose authentication or session/control directories")
-			}
-		}
-		read = append(read, r)
+	granted, err := grantedReadPaths(c.SessionIsolation, protected)
+	if err != nil {
+		return nil, err
 	}
+	read = append(read, granted...)
+	read = append(read, c.runtimeReadPaths...)
 	// Canonical paths prevent duplicate mounts through /bin -> /usr/bin and
 	// /var -> /private/var. Custom paths were checked against protected roots.
 	resolved := []string{}
@@ -181,21 +269,12 @@ func newNativeToolPolicy(c ProviderConfig, s *sessionsandbox.Session) (*nativeTo
 	}
 	read = resolved
 	checkRoots := append([]string(nil), read...)
-	if c.Provider == "codex" && runtime.GOOS == "linux" {
+	if c.Provider == "codex" {
 		// Codex :minimal adds these platform code/config roots implicitly.
-		checkRoots = append(checkRoots, "/usr", "/etc", "/nix/store", "/run/current-system/sw")
+		checkRoots = append(checkRoots, codexSystemDirectories(runtime.GOOS)...)
 	}
-	for _, blocked := range protected {
-		if blocked == "" {
-			continue
-		}
-		blocked = canonicalProspectivePath(blocked)
-		for _, grant := range checkRoots {
-			grant = canonicalProspectivePath(grant)
-			if blocked == grant || strings.HasPrefix(blocked, grant+"/") {
-				return nil, errors.New("authentication and session roots must be outside readable system/code paths")
-			}
-		}
+	if err := checkReadableDirectories(c.SessionIsolation, protected, checkRoots); err != nil {
+		return nil, err
 	}
 	writes := []string{s.Workspace(), s.ToolHome(), s.Temp()}
 	// Tools must not replace or unlink the coordination inode, including when
@@ -213,11 +292,17 @@ func newNativeToolPolicy(c ProviderConfig, s *sessionsandbox.Session) (*nativeTo
 
 	filesystem := map[string]string{":minimal": "read"}
 	fs := []string{`":minimal"="read"`}
+	if runtime.GOOS == "darwin" {
+		for _, root := range sharedTemporaryRoots {
+			fs = append(fs, jsonString(root)+`="none"`)
+			filesystem[root] = "none"
+		}
+	}
 	for _, p := range read {
 		// Codex mounts individual read roots; file symlink destinations cannot
 		// be rebound. Its :minimal profile already supplies system dir aliases.
 		r, err := filepath.EvalSymlinks(p)
-		if err != nil || filesystem[r] != "" {
+		if err != nil || filesystem[r] != "" || runtime.GOOS == "linux" && strings.HasPrefix(r, "/dev/") {
 			continue
 		}
 		fs = append(fs, jsonString(r)+`="read"`)
@@ -289,7 +374,7 @@ func newNativeToolPolicy(c ProviderConfig, s *sessionsandbox.Session) (*nativeTo
 	}
 	commandReadRoots := append([]string(nil), read...)
 	if c.Provider == "codex" && runtime.GOOS == "linux" {
-		commandReadRoots = append(commandReadRoots, "/usr", "/etc", "/nix/store", "/run/current-system/sw")
+		commandReadRoots = append(commandReadRoots, codexSystemDirectories(runtime.GOOS)...)
 	}
 	return &nativeToolPolicy{codex: codex, codexFilesystem: filesystem, claude: jsonObject(settings), commandReadRoots: commandReadRoots}, nil
 }
@@ -341,7 +426,7 @@ func nativeHostCommand(ctx context.Context, c ProviderConfig, bin string, args [
 	// Restore the OS login identity omitted by the scrubbed client environment.
 	// Tools may inherit these names according to the client's environment policy.
 	command.Env = providerprocess.WithIdentity(command.Env)
-	providerprocess.Configure(command)
+	providerprocess.ConfigureTree(command)
 	return command
 }
 

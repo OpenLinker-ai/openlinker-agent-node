@@ -58,6 +58,10 @@ v0.1.62-rc.1，不包含历史 v0.1.62 标签及其他旧版本。
    predecessor's set. An unstarted feature-changing operation requires an explicit
    set when changing version again. GET exposes the outstanding operation's
    before/after sets. Same-version restart cannot change features.
+   Nodes that run Codex, Claude or ACP agents with isolation on also register
+   `session_isolation.v1`. Run the target binary with `--check-config` in the environment of
+   the service and use its `runtime_features` as `target_features`. The current fixture runs
+   without isolation, so it does not cover this capability.
 2. Drain the whole Node; finish every Attempt, event/result ACK and SDK spool
    entry under the existing identity. Stop all processes using its DataDir.
 3. Use an administrator JWT to GET then POST
@@ -83,6 +87,8 @@ the controlled flow. Do not roll back Core schemas 095/099 to force a Node to st
 新 Session 以更高 epoch、draining/零容量接入，核实后再激活。超时须先用原 operation ID
 对账，过期须申请新操作。不得伪报旧版本、清空 spool、恢复旧快照或共用 DataDir 并行启动。
 不在精确验证矩阵内的旧版本采用明确的新身份登记流程，不宣称原地迁移。
+开启隔离的 Node 还会登记 `session_isolation.v1`：在服务的环境里用目标二进制运行 `--check-config`，
+把输出的 `runtime_features` 作为 `target_features`。当前测试矩阵关闭隔离，没有覆盖这项能力。
 
 ## Root-owned acceptance fixture
 

@@ -2,11 +2,23 @@ package agentnode
 
 import (
 	"encoding/json"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 )
+
+func reportedFeatures(optional ...string) string {
+	names := append([]string{"assignment_confirm", "cancel", "event_ack", "lease_fence", "persistent_spool", "renew", "result_ack", "resume", "session_drain"}, optional...)
+	slices.Sort(names)
+	return `"runtime_features":["` + strings.Join(names, `","`) + `"]`
+}
+
+func nativeFeatures(provider string, isolated ...string) string {
+	return reportedFeatures(append(isolated, "delegated_run_read.v1", "mcp_bindings.v1", "skill_packages.v1", "skill_packages."+provider+".v1")...)
+}
 
 func nativeProviderConfig(t *testing.T, node *Node) agentexec.ProviderConfig {
 	t.Helper()
@@ -22,6 +34,7 @@ func nativeProviderConfig(t *testing.T, node *Node) agentexec.ProviderConfig {
 }
 
 func TestHostAuthWaitStatusEventIsOffByDefault(t *testing.T) {
+	withPhysicalMemory(t, 64<<30, nil)
 	if HostAuthWaitStatusEventEnvironment != "OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT" {
 		t.Fatalf("variable name = %s", HostAuthWaitStatusEventEnvironment)
 	}
@@ -42,27 +55,31 @@ func TestHostAuthWaitStatusEventIsOffByDefault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"` + provider +
-				`","web_search":true,"session_isolation":"native","session_reuse":true,"host_auth_concurrency":"serial","mock":false}}`
-			if string(report) != want {
-				t.Fatalf("the default configuration report differs from the base revision:\n%s\nwant:\n%s", report, want)
+			want := `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures(provider, "session_isolation.v1") +
+				`,"native":{"provider":"` + provider + `","web_search":true,"session_isolation":"native","session_reuse":true,"host_auth_concurrency":"serial","mock":false,` +
+				`"session_limits":{"max_file_mb":2048,"max_disk_mb":10240,"max_memory_mb":8192,"max_processes":512,"min_free_disk_mb":1024,"retention_days":30}}`
+			if provider == "codex" && runtime.GOOS == "darwin" {
+				want += `,"warnings":["codex_programs_visible_on_macos"]`
+			}
+			if want += "}"; string(report) != want {
+				t.Fatalf("the default configuration report has another shape:\n%s\nwant:\n%s", report, want)
 			}
 		}
 	}
 }
 
-func TestDefaultConfigurationReportsMatchTheBaseRevision(t *testing.T) {
+func TestDefaultConfigurationReportsKeepTheirShape(t *testing.T) {
 	workspace := t.TempDir()
 	for _, scenario := range []struct {
 		values map[string]string
 		want   string
 	}{
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "http", "OPENLINKER_AGENT_NODE_HTTP_URL": "http://127.0.0.1:1/run"},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + reportedFeatures() + `}`},
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CODEX_WORKSPACE": workspace},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"codex","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures("codex") + `,"native":{"provider":"codex","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "claude", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE": workspace},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"native":{"provider":"claude","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures("claude") + `,"native":{"provider":"claude","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
 	} {
 		for _, value := range []string{"", "false"} {
 			values := map[string]string{HostAuthWaitStatusEventEnvironment: value}
@@ -96,6 +113,10 @@ func TestAdapterExecutableNamesItsSetting(t *testing.T) {
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CODEX_WORKSPACE": workspace,
 			"OPENLINKER_AGENT_NODE_CODEX_BIN": "/opt/tools/codex"}, setting: "OPENLINKER_AGENT_NODE_CODEX_BIN", executable: "/opt/tools/codex"},
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_CODEX_MOCK_RESPONSE": "mock"}},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "acp", "OPENLINKER_AGENT_NODE_ACP_AGENT": "gemini", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_ACP_WORKSPACE": workspace},
+			setting: "OPENLINKER_AGENT_NODE_ACP_BIN", executable: "gemini"},
+		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "acp", "OPENLINKER_AGENT_NODE_ACP_AGENT": "gemini", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_ACP_WORKSPACE": workspace,
+			"OPENLINKER_AGENT_NODE_ACP_BIN": "/opt/tools/gemini"}, setting: "OPENLINKER_AGENT_NODE_ACP_BIN", executable: "/opt/tools/gemini"},
 	} {
 		node, err := NewFromLookup(func(key string) string { return scenario.values[key] })
 		if err != nil {
@@ -151,8 +172,13 @@ func TestHostAuthWaitStatusEventRejectsTyposAndUnisolatedAdapters(t *testing.T) 
 			t.Fatalf("%s rejected an explicit off: %v", provider, err)
 		}
 	}
-	for _, adapter := range []string{"http", "openclaw", "command", "a2a"} {
+	for _, adapter := range []string{"http", "openclaw", "command", "a2a", "acp"} {
 		values := map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": adapter, HostAuthWaitStatusEventEnvironment: "true"}
+		if adapter == "acp" {
+			values["OPENLINKER_AGENT_NODE_ACP_AGENT"] = "gemini"
+			values["OPENLINKER_URL"] = "https://core.example"
+			values["HOME"] = t.TempDir()
+		}
 		_, err := NewFromLookup(func(key string) string { return values[key] })
 		if err == nil || !strings.Contains(err.Error(), "HOST_AUTH_WAIT_STATUS_EVENT requires native") {
 			t.Fatalf("%s accepted a native-only setting: %v", adapter, err)

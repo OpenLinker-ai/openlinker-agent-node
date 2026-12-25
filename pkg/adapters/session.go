@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -21,41 +22,47 @@ func sessionStoreKey(provider, workspace, sessionKey string) string {
 func sessionKeyHash(provider, workspace, sessionKey string) string {
 	return providersession.KeyHash(provider, workspace, sessionKey)
 }
-func readSessionStore(path string) providersession.Store { return providersession.Read(path) }
-func lockSession(provider, workspace, sessionKey string) func() {
-	return providersession.Lock(provider, workspace, sessionKey)
+
+func storedSessions(config ProviderConfig, provider, workspace string) providersession.File {
+	if config.sandbox != nil {
+		return config.sandbox.StoredConversation()
+	}
+	return providersession.File{Path: sessionStorePath(config.SessionStore, provider, workspace)}
+}
+
+func lockSession(ctx context.Context, provider, workspace, sessionKey string) (release func(), err error) {
+	return providersession.LockContext(ctx, provider, workspace, sessionKey)
 }
 
 // The product binds the persisted cursor to the selected private session before
 // invoking shared filtering. A different/legacy session must replay all history.
-func runWithSessionHistory(run RunContext, path, provider, workspace, key, id string) RunContext {
-	run.SkillPackagesAlreadyLoaded = id != ""
-	if id == "" || run.Conversation == nil {
-		return run
-	}
-	record := readSessionStore(path).Sessions[sessionStoreKey(provider, workspace, key)]
-	if record.SessionID != id {
+func runWithSessionHistory(run RunContext, remembered providersession.Record) RunContext {
+	run.SkillPackagesAlreadyLoaded = remembered.SessionID != ""
+	if remembered.SessionID == "" || run.Conversation == nil {
 		return run
 	}
 	conversation := *run.Conversation
-	conversation.HistoryBeforeCurrent = providersession.UnseenHistory(run.Conversation.HistoryBeforeCurrent, record.HistorySeen)
+	conversation.HistoryBeforeCurrent = providersession.UnseenHistory(run.Conversation.HistoryBeforeCurrent, remembered.HistorySeen)
 	run.Conversation = &conversation
 	return run
 }
 
 func loadSessionForClientMode(
-	path,
+	stored providersession.File,
 	provider,
 	workspace,
 	sessionKey,
 	clientMode string,
-) (sessionID string, generation uint64, modeChanged bool) {
-	store := readSessionStore(path)
+) (remembered providersession.Record, modeChanged bool, err error) {
+	store, err := stored.Load()
+	if err != nil {
+		return providersession.Record{}, false, err
+	}
 	record, ok := store.Sessions[sessionStoreKey(provider, workspace, sessionKey)]
 	if !ok {
-		return "", 1, false
+		return providersession.Record{ClientModeGeneration: 1}, false, nil
 	}
-	generation = record.ClientModeGeneration
+	generation := record.ClientModeGeneration
 	if generation == 0 {
 		generation = 1
 	}
@@ -64,13 +71,14 @@ func loadSessionForClientMode(
 		storedMode = "standard"
 	}
 	if storedMode != clientMode {
-		return "", generation + 1, true
+		return providersession.Record{ClientModeGeneration: generation + 1}, true, nil
 	}
-	return strings.TrimSpace(record.SessionID), generation, false
+	record.SessionID, record.ClientModeGeneration = strings.TrimSpace(record.SessionID), generation
+	return record, false, nil
 }
 
 func saveSessionForClientMode(
-	path,
+	stored providersession.File,
 	provider,
 	workspace,
 	sessionKey,
@@ -86,7 +94,7 @@ func saveSessionForClientMode(
 	if generation == 0 {
 		generation = 1
 	}
-	return providersession.Update(path, func(store *providersession.Store) bool {
+	return stored.Update(func(store *providersession.Store) bool {
 		key := sessionStoreKey(provider, workspace, sessionKey)
 		previous := store.Sessions[key]
 		record := providersession.Record{
@@ -139,8 +147,8 @@ func providerSessionScope(provider string, config ProviderConfig, run RunContext
 	return namespace, key
 }
 
-func deleteSessionID(path, provider, workspace, sessionKey string) error {
-	return providersession.Update(path, func(store *providersession.Store) bool {
+func deleteSessionID(stored providersession.File, provider, workspace, sessionKey string) error {
+	return stored.Update(func(store *providersession.Store) bool {
 		key := sessionStoreKey(provider, workspace, sessionKey)
 		if _, ok := store.Sessions[key]; !ok {
 			return false
