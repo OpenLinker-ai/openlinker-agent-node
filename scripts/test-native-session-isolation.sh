@@ -147,6 +147,9 @@ required=(
   TestACheckThatEndsWhileItIsConfirmedDoesNotCount
   TestAClientThatIsReplacedDuringItsCheckDoesNotCount
   TestChangedClientIsCheckedAgainBeforeTheNextRun
+  TestStartupCheckHasATimeLimit
+  TestOrdersShareAFailedCheck
+  TestAnOrderDoesNotFailBecauseOfAClientThatWasReplaced
   TestStartupCheckRefusesACodexConfigurationThatNeedsAWithheldKey
   TestIsolatedCodexReceivesItsGatewayKeyOutsideItsEnvironment
 )
