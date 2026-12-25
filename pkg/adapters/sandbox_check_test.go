@@ -231,6 +231,8 @@ func newCheckedClient(t *testing.T, provider, mode string) (ProviderConfig, chec
 	config := isolationConfig(t, provider)
 	if provider == "acp" {
 		config = agentConfig(t, "https://model.invalid")
+	} else if err := checkSandboxDependencies(t.Context(), provider); err != nil {
+		t.Skip(err)
 	}
 	directory := t.TempDir()
 	client := checkedClient{path: filepath.Join(directory, provider), provider: provider, log: filepath.Join(directory, "log"), t: t}
