@@ -10,6 +10,7 @@ import (
 )
 
 type HTTPAdapter struct {
+	invitedCallerPolicy
 	URL        string
 	Headers    map[string]string
 	HTTPClient *http.Client

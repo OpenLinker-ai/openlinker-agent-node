@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 export const nodeModule = "github.com/OpenLinker-ai/openlinker-agent-node";
 const forbiddenModules = ["github.com/OpenLinker-ai/openlinker-plugin", "github.com/OpenLinker-ai/openlinker-cli"];
 const leafForbidden = [...forbiddenModules, `${nodeModule}/internal`, `${nodeModule}/cmd`, "github.com/spf13/cobra"];
+const callerPolicy = `${nodeModule}/pkg/adapters/collabcallers`;
 const productionForbidden = ["testing", `${nodeModule}/pkg/adapters/providertest`];
 const platforms = ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"];
 const within = (value, prefix) => value === prefix || value.startsWith(`${prefix}/`);
@@ -90,6 +91,10 @@ export function checkAdapterBoundaries(root, { targets = platforms, environment 
           assert.ok(typeof entry.ImportPath === "string", "missing package identity");
           assert.ok(!denied.some((prefix) => within(entry.ImportPath, prefix)), `forbidden package: ${entry.ImportPath}`);
           if (entry.Module) rejectModule(entry.Module.Path);
+          if (entry.ImportPath === callerPolicy) {
+            assert.equal(entry.Name, "collabcallers", "invalid collabcallers package name");
+            assert.ok(!entry.Deps?.includes(`${nodeModule}/pkg/adapters`), "forbidden collabcallers dependency on pkg/adapters");
+          }
         }
         results.push({ target, cgo_enabled: CGO_ENABLED, scope: pattern, packages: packages.length });
       }
@@ -106,6 +111,7 @@ export function checkAdapterBoundaries(root, { targets = platforms, environment 
       assert.ok(!productionForbidden.some((prefix) => within(entry.ImportPath, prefix)), `forbidden production package: ${entry.ImportPath}`);
       if (entry.Module) rejectModule(entry.Module.Path);
     }
+    assert.ok(packages.some((entry) => entry.ImportPath === callerPolicy), "missing collabcallers in production command graph");
     productionResults.push({ target, cgo_enabled: "0", scope: pattern, packages: packages.length, commands: commands.length });
   }
   return { scope: "isolated_module_graph_and_packages", gowork: "off", modules: modules.length, results, production_results: productionResults };

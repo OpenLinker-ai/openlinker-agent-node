@@ -38,11 +38,19 @@ func withDelegation(provider Provider, config ProviderConfig) (Provider, error) 
 }
 
 func (provider delegationProvider) Run(ctx context.Context, run RunContext) (openlinker.RuntimeResult, error) {
+	if err := run.Interactions.Validate(run.Authority != nil); err != nil {
+		return openlinker.RuntimeResult{}, openlinker.ErrRuntimeInteractionUnsupported
+	}
+	if run.Interactions.AllowsWaiting() && provider.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, provider.config.Timeout)
+		defer cancel()
+	}
 	tools, digest, err := agentdelegation.DecodeBound(run.MCPSnapshot, run.Authority != nil)
 	if err != nil {
 		return openlinker.RuntimeResult{}, err
 	}
-	if len(tools) == 0 && len(provider.config.DelegationTargets) == 0 {
+	if len(tools) == 0 && len(provider.config.DelegationTargets) == 0 && !run.Interactions.OffersQuestion() {
 		return provider.provider.Run(ctx, run)
 	}
 	unavailable := func(err error) (openlinker.RuntimeResult, error) {
@@ -62,11 +70,12 @@ func (provider delegationProvider) Run(ctx context.Context, run RunContext) (ope
 	}
 	run.BoundMCPTools, run.BoundMCPDigest = tools, digest
 
-	if run.ReadDelegatedRun == nil {
+	if run.ReadDelegatedRun == nil && (len(tools) != 0 || len(provider.config.DelegationTargets) != 0) {
 		return unavailable(openlinker.ErrRuntimeDelegationUnsupported)
 	}
 	broker, err := agentdelegation.StartBound(ctx, provider.config.DelegationBrokerRoot, run.RunID, provider.config.DelegationTargets, tools, agentdelegation.Callbacks{
-		CallAgent: run.CallAgent, ReadRun: run.ReadDelegatedRun,
+		Interactions: run.Interactions,
+		CallAgent:    run.CallAgent, ReadRun: run.ReadDelegatedRun,
 		BoundToolUsed: func(tool agentdelegation.BoundTool) error {
 			if run.Emit == nil {
 				return nil
@@ -111,6 +120,10 @@ func providerConfigForDelegationRun(config ProviderConfig, run RunContext) Provi
 		return config
 	}
 	config.boundMCPTools, config.boundMCPDigest = run.BoundMCPTools, run.BoundMCPDigest
+	config.interactions = run.Interactions
+	if run.Interactions.AllowsWaiting() {
+		config.SessionReuse = false
+	}
 	config.DelegationSocket = run.DelegationSocket
 	config.DelegationProxyBin = run.DelegationProxyBin
 	environment := config.Env
@@ -138,7 +151,7 @@ func codexDelegationMCPArguments(config ProviderConfig) []string {
 	}
 	command, _ := json.Marshal(config.DelegationProxyBin)
 	arguments, _ := json.Marshal(agenthost.DelegationProxyArguments("codex"))
-	names, _ := json.Marshal(agentdelegation.BoundToolNames(config.DelegationTargets, config.boundMCPTools))
+	names, _ := json.Marshal(config.interactions.ToolNames(config.DelegationTargets, config.boundMCPTools))
 	return []string{
 		"-c", "mcp_servers.openlinker_delegation.command=" + string(command),
 		"-c", "mcp_servers.openlinker_delegation.args=" + string(arguments),

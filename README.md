@@ -247,6 +247,55 @@ for networks where WebSocket is known to be unavailable. Transport changes are
 implemented by the SDK and reuse the current session identity, journal,
 encrypted spool, leases, and per-Run cancellation state.
 
+## Accepting invited callers
+
+Set `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS=true` to let a compatible Core
+assign Runs authorized by an invitation to this Node. The default is **false**.
+Unset, empty and whitespace-only values keep the current feature set. The switch
+accepts `true/false`, `1/0`, `yes/no` and `on/off`, ignoring case and surrounding
+whitespace. Other values stop startup before discovery. Run
+`openlinker-agent-node --check-config` in the service environment to inspect
+the top-level `accept_invited_callers` boolean. It reports configured intent.
+Core enrollment and provider preflight happen at startup.
+
+When enabled, the SDK Worker adds `collab_callers.v1` to the existing Runtime
+features. Core controls invitations, grants and assignment eligibility. A Node
+without this feature remains eligible for ordinary Runs. If only Nodes without
+this feature are available, Core reports `missing_feature` for queued Runs that
+require it. The switch adds no grant IDs, grant versions or required features
+to backend requests or provider prompts.
+
+- **Codex and Claude** require [native isolation](docs/native-session-isolation.md).
+  Startup rejects `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` and Codex mock
+  responses. Runs require a trusted Core principal and current conversation.
+  Only invite people you trust. Invited callers and the owner use the same
+  configured tools and host login. Session storage is separate for each
+  principal and conversation.
+- **HTTP, OpenClaw, command and A2A** rely on the operator and backend for
+  isolation. Review access to files, credentials, tools and external services
+  before enabling this switch. Advertising a feature cannot verify those controls.
+
+Changing the switch in either direction changes the enrolled feature set.
+Core rejects a same-version restart under the old identity with different features.
+Use a [Core-controlled version change](docs/controlled-upgrade.md) with the complete
+`target_features` set or enroll a new identity with a new credential and private
+data directory. Before removal, disable invitations for the Agent, let affected
+Runs finish or revoke the grants, and confirm all work and SDK uploads have
+settled. Preserve the existing data directory and spool.
+
+## Questions and bound MCP approvals
+
+`OPENLINKER_AGENT_INTERACTIONS` defaults to off. When enabled, startup requires
+a standard profile with Codex CLI 0.180.0 or Claude Code 2.1.358. The Worker
+advertises questions and bound MCP approvals after preflight. Core controls
+whether a particular assignment may wait and which operations need approval.
+The decision only applies to the original attempt, binding and arguments.
+
+Native session isolation uses a different profile. Use separate enrollments
+and data directories for interactions and for isolated invited callers. Keep
+the isolation required by invited callers enabled. A feature change requires
+the enrollment procedure described above.
+
 ## Backend envelope
 
 HTTP and command backends receive a run envelope. When the local helper is

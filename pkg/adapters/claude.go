@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/claudepolicy"
 	"os"
 	"os/exec"
@@ -235,13 +234,13 @@ func claudeAuthFailedResult(reported string) openlinker.RuntimeResult {
 func claudeArguments(config ProviderConfig, permission, sessionID string) []string {
 	args := []string{"--safe-mode", "--no-chrome", "--disable-slash-commands"}
 	if config.sandbox != nil {
-		if len(config.boundMCPTools) > 0 {
+		if len(config.boundMCPTools) > 0 || config.interactions.OffersQuestion() {
 			args = claudepolicy.MCPArgs(claudeRunMCPConfig(config), config.toolPolicy.claude, nativeClaudeTools(config))
 		} else {
 			args = append(args, "--restricted", "--strict-mcp-config", "--mcp-config", claudeRunMCPConfig(config), "--permission-prompts", "none", "--settings", config.toolPolicy.claude, "--tools", strings.Join(nativeClaudeTools(config), ","))
 		}
 		permission = "default"
-	} else if len(config.boundMCPTools) > 0 && len(config.DelegationTargets) == 0 {
+	} else if (len(config.boundMCPTools) > 0 || config.interactions.OffersQuestion()) && len(config.DelegationTargets) == 0 {
 		args = claudepolicy.MCPArgs(claudeRunMCPConfig(config), "", claudepolicy.BuiltinTools(config.AllowedTools, config.WebSearch))
 	} else if config.DelegationSocket != "" {
 		args = []string{"--bare", "--no-chrome", "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", claudeRunMCPConfig(config)}
@@ -268,7 +267,7 @@ func claudeArguments(config ProviderConfig, permission, sessionID string) []stri
 		}
 	}
 	if config.DelegationSocket != "" {
-		for _, tool := range agentdelegation.BoundToolNames(config.DelegationTargets, config.boundMCPTools) {
+		for _, tool := range config.interactions.ToolNames(config.DelegationTargets, config.boundMCPTools) {
 			allowed = appendUniqueString(allowed, "mcp__openlinker_delegation__"+tool)
 		}
 	}

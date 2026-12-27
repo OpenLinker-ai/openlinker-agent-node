@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -255,6 +256,7 @@ func (handler runtimeAdapterHandler) Handle(
 		}
 	}
 	runCtx := RunContext{
+		Interactions:      agentdelegation.ForAssignment(assignment),
 		MCPSnapshot:       assignmentMetadata["_openlinker_mcp_bindings"],
 		PackageSnapshot:   assignmentMetadata["_openlinker_skill_packages"],
 		AttemptDeadlineAt: assignment.AttemptDeadlineAt,

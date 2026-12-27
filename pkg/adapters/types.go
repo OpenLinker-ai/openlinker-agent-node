@@ -13,6 +13,7 @@ import (
 )
 
 type ProviderConfig struct {
+	interactions   agentdelegation.Interactions
 	boundMCPTools  []agentdelegation.BoundTool
 	boundMCPDigest string
 	// SessionIsolation is experimental; its configuration is not a stable API.
@@ -91,6 +92,7 @@ type ConversationMessage struct {
 }
 
 type RunContext struct {
+	Interactions               agentdelegation.Interactions
 	MCPSnapshot                any
 	BoundMCPTools              []agentdelegation.BoundTool
 	BoundMCPDigest             string

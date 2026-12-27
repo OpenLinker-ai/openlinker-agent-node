@@ -13,6 +13,7 @@ import (
 )
 
 type CommandAdapter struct {
+	invitedCallerPolicy
 	Command      string
 	Args         []string
 	CWD          string

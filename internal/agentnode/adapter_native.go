@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agenthost"
+	"os"
 	"sync"
+	"sync/atomic"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/skillpackages"
@@ -15,17 +17,23 @@ import (
 // NativeAdapter embeds the canonical Codex/Claude execution backend. Agent Node
 // owns hosting and SDK lifecycle, and never reimplements a provider protocol.
 type NativeAdapter struct {
-	Config         agentexec.ProviderConfig
-	once           sync.Once
-	provider       agentexec.Provider
-	providerErr    error
-	configOnce     sync.Once
-	preparedConfig agentexec.ProviderConfig
-	configErr      error
+	invitedCallerPolicy
+	interactionFeatures atomic.Pointer[[]string]
+	Config              agentexec.ProviderConfig
+	once                sync.Once
+	provider            agentexec.Provider
+	providerErr         error
+	configOnce          sync.Once
+	preparedConfig      agentexec.ProviderConfig
+	configErr           error
 }
 
 func (adapter *NativeAdapter) configuration() (agentexec.ProviderConfig, error) {
 	adapter.configOnce.Do(func() {
+		if err := adapter.invitedCallerPolicy.checkNative(adapter.Config.SessionIsolation.Enabled(), false); err != nil {
+			adapter.configErr = err
+			return
+		}
 		adapter.preparedConfig, adapter.configErr = prepareNativeCredentials(adapter.Config)
 	})
 	return adapter.preparedConfig, adapter.configErr
@@ -45,6 +53,15 @@ func (adapter *NativeAdapter) backend() (agentexec.Provider, error) {
 	return adapter.provider, adapter.providerErr
 }
 
+func (adapter *NativeAdapter) configuredInteractions(version string) ([]string, error) {
+	config := adapter.Config
+	profile := config.ExecutionProfile
+	if config.SessionIsolation.Enabled() {
+		profile = "native"
+	}
+	return agentdelegation.ConfiguredInteractions(os.Getenv(agentdelegation.InteractionEnv), config.Provider, version, profile)
+}
+
 func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	config, err := adapter.configuration()
 	if err != nil {
@@ -53,7 +70,12 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if err := agentexec.CheckSessionIsolation(ctx, config); err != nil {
 		return err
 	}
-	if _, err := agentexec.CheckProviderCLI(ctx, config); err != nil {
+	version, err := agentexec.CheckProviderCLI(ctx, config)
+	if err != nil {
+		return err
+	}
+	features, err := adapter.configuredInteractions(version)
+	if err != nil {
 		return err
 	}
 	if len(config.DelegationTargets) == 0 {
@@ -65,6 +87,9 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 		return fmt.Errorf("MCP delivery preflight: private broker unavailable: %w", err)
 	}
 	_, err = adapter.backend()
+	if err == nil {
+		adapter.interactionFeatures.Store(&features)
+	}
 	return err
 }
 
@@ -72,7 +97,10 @@ func (adapter *NativeAdapter) RuntimeFeatures() []string {
 	features := skillpackages.Features(adapter.Config.Provider)
 	// Startup preflight fails explicitly; transient failures must not shrink an enrolled feature set.
 	features = append(features, agentdelegation.Feature, openlinker.RuntimeDelegatedRunReadFeature)
-	return features
+	if supported := adapter.interactionFeatures.Load(); supported != nil {
+		features = append(features, (*supported)...)
+	}
+	return append(features, adapter.invitedCallerPolicy.RuntimeFeatures()...)
 }
 
 func (adapter *NativeAdapter) Run(ctx context.Context, input any, run RunContext) (any, error) {
@@ -81,6 +109,7 @@ func (adapter *NativeAdapter) Run(ctx context.Context, input any, run RunContext
 		return nil, err
 	}
 	native := agentexec.RunContext{
+		Interactions:    run.Interactions,
 		MCPSnapshot:     run.MCPSnapshot,
 		PackageSnapshot: run.PackageSnapshot,
 		RunID:           run.RunID, AgentID: run.AgentID, Input: input,

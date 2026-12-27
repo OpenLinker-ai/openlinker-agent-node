@@ -13,6 +13,7 @@ import (
 // prompt, progress, session security, and recovery are owned only by agentexec.
 // Legacy Node session maps are not imported; Core history seeds a new session.
 type CodexAdapter struct {
+	invitedCallerPolicy
 	SessionIsolation     sessionsandbox.Config
 	HostAuthConcurrency  string
 	CodexBin             string
@@ -47,7 +48,7 @@ type CodexAdapter struct {
 
 func (a *CodexAdapter) native() *NativeAdapter {
 	a.once.Do(func() {
-		a.adapter = &NativeAdapter{Config: agentexec.ProviderConfig{
+		a.adapter = &NativeAdapter{invitedCallerPolicy: a.invitedCallerPolicy, Config: agentexec.ProviderConfig{
 			Provider: "codex", Bin: a.CodexBin, Workspace: a.Workspace,
 			CodexBaseURL:        a.BaseURL,
 			SessionIsolation:    a.SessionIsolation,
@@ -67,7 +68,7 @@ func (a *CodexAdapter) native() *NativeAdapter {
 
 func (a *CodexAdapter) Preflight(ctx context.Context) error {
 	if a.MockResponse != "" {
-		return nil
+		return a.invitedCallerPolicy.checkNative(a.SessionIsolation.Enabled(), true)
 	}
 	return a.native().Preflight(ctx)
 }
@@ -81,6 +82,9 @@ func (a *CodexAdapter) RuntimeFeatures() []string {
 
 func (a *CodexAdapter) Run(ctx context.Context, input any, run RunContext) (any, error) {
 	if a.MockResponse != "" {
+		if err := a.invitedCallerPolicy.checkNative(a.SessionIsolation.Enabled(), true); err != nil {
+			return nil, err
+		}
 		if run.Emit != nil {
 			run.Emit("run.message.delta", JSONMap{"text": "Codex is processing the task."})
 		}

@@ -7,6 +7,16 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 
 ## Unreleased
 
+- Add opt-in handler questions and bound MCP approvals for verified standard
+  profiles with `OPENLINKER_AGENT_INTERACTIONS`. Invited native callers require
+  a separate, isolated profile. Keep existing session roots when recognizing
+  Codex's Linux `tmp/arg0-linux` layout and the earlier `tmp/arg0` layout.
+
+- Add `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS` (default off) and the
+  `accept_invited_callers` configuration report field. Opting in advertises
+  `collab_callers.v1`. Codex and Claude require native isolation. Changing an
+  enrollment requires a controlled version change or fresh enrollment.
+  [Drain affected Runs before removing the feature](README.md#accepting-invited-callers).
 - Claude: a Claude Code CLI that is not signed in or whose login expired no longer
   holds a Run until the Node timeout (30 minutes by default). The Run fails with
   `PROVIDER_AUTH_FAILED` and the CLI's own message (for example "Failed to

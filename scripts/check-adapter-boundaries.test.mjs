@@ -52,8 +52,9 @@ test("real isolated Go graphs reject direct, transitive, replacement, host and p
   async function source(imports = `import _ "${leaf}"`) {
     await file(join(root, "pkg/adapters/value.go"), `package adapters\n${imports}\nconst Value = 1\n`);
   }
+  const callers = join(root, "pkg/adapters/collabcallers/callers.go");
   const commandPath = join(root, "cmd/fixture/main.go");
-  async function command(extraImport = "") {
+  async function command(extraImport = `_ "${nodeModule}/pkg/adapters/collabcallers"`) {
     await file(commandPath, `package main\nimport (\n "${nodeModule}/pkg/adapters"\n ${extraImport}\n)\nfunc main() { _ = adapters.Value }\n`);
   }
   function download() {
@@ -65,6 +66,7 @@ test("real isolated Go graphs reject direct, transitive, replacement, host and p
   const check = (targets = ["linux/amd64"]) => checkAdapterBoundaries(root, {targets, environment});
   await manifest();
   await source();
+  await file(callers, "package collabcallers\n");
   await command();
   await file(join(root, "pkg/adapters/providertest/value.go"), "package providertest\nconst Value = 1\n");
   await file(join(root, "pkg/adapters/value_test.go"), `package adapters\nimport (\n "testing"\n _ "${nodeModule}/pkg/adapters/providertest"\n)\nfunc TestFixture(t *testing.T) {}\n`);
@@ -76,6 +78,15 @@ test("real isolated Go graphs reject direct, transitive, replacement, host and p
   assert.equal(baseline.results.length, 4, "test-inclusive graphs retain their existing count");
   assert.equal(baseline.production_results.length, 1, "production graphs are reported separately");
   assert.equal(baseline.production_results[0].commands, 1);
+
+  await command("");
+  assert.throws(() => check(), /missing.*collabcallers/, "the production command must include the caller policy");
+  await command();
+  await file(callers, `package collabcallers\nimport _ "${nodeModule}/pkg/adapters"\n`);
+  assert.throws(() => check(), /forbidden.*adapters/, "the policy leaf must not depend on provider execution");
+  await file(callers, "package wrongpackage\n");
+  assert.throws(() => check(), /collabcallers/, "the public package name is part of the contract");
+  await file(callers, "package collabcallers\n");
 
   for (const path of [plugin, `${plugin}/nested`, cli]) {
     await manifest(`require ${path} v1.0.0`);
@@ -146,6 +157,7 @@ test("real isolated Go graphs reject direct, transitive, replacement, host and p
   await rm(join(root, "pkg/adapters/value_test.go"));
   await rm(join(root, "pkg/adapters/providertest"), { recursive: true, force: true });
   await rm(join(root, "pkg/adapters/value.go"));
+  await rm(join(root, "pkg/adapters/collabcallers"), { recursive: true });
   assert.throws(() => check(), /no adapter packages|empty Go JSON/);
   await rmdir(join(root, "pkg/adapters"));
   assert.throws(() => check(), /ENOENT/);

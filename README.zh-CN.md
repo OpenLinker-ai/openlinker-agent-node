@@ -179,6 +179,41 @@ SDK 加密 spool 的上限是 512 MiB 和 10,000 条记录。使用量达到 80%
 服务，可以使用 `ws`；只有明确知道网络不支持 WebSocket 时才固定为 `pull`。切换时会
 由 SDK 实现，并沿用当前 session identity、journal、加密 spool、lease 和逐 Run 的取消状态。
 
+## 接受受邀调用者
+
+在服务环境中设置 `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS=true`，允许支持协作的 Core
+把依据邀请授权创建的 Run 派给此 Node。开关**默认关闭**。未设置、空值或只有空白字符时，
+原有特性集合不变。支持 `true/false`、`1/0`、`yes/no` 和 `on/off`，忽略大小写和首尾空白。
+其他值会在服务发现前报错退出。用相同环境运行 `openlinker-agent-node --check-config`，
+可查看顶层布尔字段 `accept_invited_callers`。该字段只反映配置，登记与 Provider 预检在实际启动时进行。
+
+开启后，SDK Worker 在原有 Runtime 特性上追加 `collab_callers.v1`。Core 负责邀请、授权和派发，
+未声明特性的 Node 仍可处理符合条件的普通 Run。如果在线的 Node 都缺少此特性，需要该特性的
+排队任务会显示等待原因 `missing_feature`。开关不会向后端请求或模型提示中添加授权编号、
+授权版本或所需特性。
+
+- **Codex 和 Claude** 必须开启[原生会话隔离](docs/native-session-isolation.zh-CN.md)。
+  设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` 或启用 Codex 模拟响应会导致启动失败。
+  执行时必须有 Core 提供的可信主体和当前会话。各主体和会话分开存储，但仍使用主机登录和已配置
+  的工具权限。只邀请可信的人。
+- **HTTP、OpenClaw、命令和 A2A** 的隔离由操作者和后端负责。请先核实文件、凭据、工具和外部服务
+  的访问范围。特性登记无法证明这些防护已经生效。
+
+已登记的 Node 开启或关闭开关都会改变特性集合。同版本沿用原身份重启时，Core 会拒绝不一致
+的特性集合。请通过[受控版本升级](docs/controlled-upgrade.md)明确指定完整的 `target_features`，
+或用新身份、新凭据和新的私有数据目录重新登记。**撤掉特性前**，先关闭该 Agent 的邀请，
+等待受影响的 Run 排空或撤销相关授权，并确认执行与 SDK 上传均已结束。保留原数据目录和 spool。
+
+## 执行中提问和已绑定 MCP 的审批
+
+`OPENLINKER_AGENT_INTERACTIONS` 默认关闭。开启后，启动时要求标准执行配置，
+使用 Codex CLI 0.180.0 或 Claude Code 2.1.358。预检通过后 Worker 才声明提问和
+已绑定 MCP 的审批能力。Core 判断本次分配能否等待以及哪些操作需要审批。决定仅对
+本次尝试、绑定和原始参数有效。
+
+原生会话隔离使用独立的执行配置。将交互与受邀原生调用分别登记，使用各自的数据目录。
+保留受邀调用者所需的隔离。变更特性时按上面的登记流程处理。
+
 ## Backend envelope
 
 HTTP 和 command backend 会收到 run envelope。启用本地 helper 时，URL 和本次 run
