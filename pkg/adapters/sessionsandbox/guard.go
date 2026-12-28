@@ -22,9 +22,11 @@ const (
 var errGuardStopped = errors.New("session guard stopped")
 
 type fileIdentity struct {
-	device uint64
-	inode  uint64
-	born   int64
+	device     uint64
+	inode      uint64
+	born       int64
+	handleType int32
+	handle     string
 }
 
 type diskUsage struct {
