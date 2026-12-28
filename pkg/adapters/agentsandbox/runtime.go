@@ -308,8 +308,21 @@ func (r *Runtime) Fingerprint() (string, error) {
 		_, _ = fmt.Fprintf(digest, "%q %d %d %s\n", path, info.Size(), info.ModTime().UnixNano(), inode(info))
 	}
 	for _, path := range r.manifests {
-		if info, err := os.Stat(path); err == nil {
-			_, _ = fmt.Fprintf(digest, "%q %d %d %s\n", path, info.Size(), info.ModTime().UnixNano(), inode(info))
+		info, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("the agent package manifest is not a readable file")
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return "", errors.New("the agent package manifest cannot be opened")
+		}
+		_, _ = fmt.Fprintf(digest, "%q %d %d %s\n", path, info.Size(), info.ModTime().UnixNano(), inode(info))
+		_, err = io.CopyN(digest, file, info.Size())
+		if closeErr := file.Close(); err != nil || closeErr != nil {
+			return "", errors.New("the agent package manifest cannot be read")
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
