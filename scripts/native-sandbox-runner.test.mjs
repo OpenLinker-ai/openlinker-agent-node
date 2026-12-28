@@ -1,6 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { quotedArgv, hardenMacCommand, linuxCommand } from '../pkg/adapters/sessionsandbox/runner.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { quotedArgv, hardenMacCommand, linuxCommand, verifyRuntime } from '../pkg/adapters/sessionsandbox/runner.mjs';
+
+test('an external runtime must resolve the patched dependency from its own policy module', t => {
+  const root = mkdtempSync(join(tmpdir(), 'srt-deps-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const entry = join(root, 'dist', 'cli.js');
+  const setPackage = (dir, name, version) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
+  };
+  setPackage(root, '@anthropic-ai/sandbox-runtime', '0.0.77');
+  setPackage(join(root, 'node_modules', 'zod'), 'zod', '4.6.7');
+  assert.doesNotThrow(() => verifyRuntime(entry));
+  const other = join(root, 'other');
+  setPackage(other, '@anthropic-ai/sandbox-runtime', '0.0.77');
+  setPackage(join(other, 'dist', 'sandbox', 'node_modules', 'zod'), 'zod', '3.25.76');
+  assert.throws(() => verifyRuntime(join(other, 'dist', 'cli.js')), /Zod/);
+  setPackage(root, '@anthropic-ai/sandbox-runtime', '0.0.76');
+  assert.throws(() => verifyRuntime(entry), /runtime version/);
+});
 
 const quote = args => args.map(s => `'${s.replaceAll("'", `'"'"'`)}'`).join(' ');
 test('generated argv preserves quotes, newlines and shell-looking bytes without evaluation', () => {

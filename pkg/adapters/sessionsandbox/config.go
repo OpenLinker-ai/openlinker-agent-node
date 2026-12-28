@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const RuntimeVersion = "0.0.76"
+const RuntimeVersion = "0.0.77"
 
 const Feature = "session_isolation.v1"
 
