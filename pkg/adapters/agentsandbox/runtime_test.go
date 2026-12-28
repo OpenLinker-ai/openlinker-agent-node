@@ -279,3 +279,64 @@ func TestFingerprintsFollowEveryFile(t *testing.T) {
 		first = next
 	}
 }
+
+func TestFingerprintTracksManifestContentsWithUnchangedMetadata(t *testing.T) {
+	t.Parallel()
+	f := newTree(t)
+	search := f.node()
+	program := f.write("lib/node_modules/agent/cli.js", "#!/usr/bin/env node\n")
+	f.write("lib/node_modules/left/package.json", `{}`)
+	pkg := "lib/node_modules/agent/package.json"
+	lock := "lib/node_modules/.package-lock.json"
+	read := func() string {
+		t.Helper()
+		resolved, err := Resolve(program, search)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := resolved.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	f.write(pkg, `{"dependencies":{"left":"1"}}`)
+	absent := read()
+	f.write(lock, `{"version":"1"}`)
+	if absent == read() {
+		t.Fatal("installing the optional lockfile had no effect")
+	}
+	for _, name := range []string{pkg, lock} {
+		path := f.path(name)
+		before := read()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write(name, strings.Replace(string(data), "1", "2", 1))
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		after := read()
+		if before == after || after != read() {
+			t.Fatalf("fingerprint did not track %s contents", name)
+		}
+	}
+	if err := os.Remove(f.path(lock)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(f.path(lock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := Resolve(program, search)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolved.Fingerprint(); err == nil {
+		t.Fatal("accepted a directory as a lockfile")
+	}
+}
