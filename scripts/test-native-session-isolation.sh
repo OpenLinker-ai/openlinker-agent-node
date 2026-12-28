@@ -8,7 +8,7 @@ fi
 : "${OPENLINKER_TEST_NATIVE_CODEX_BIN:?Set the pinned official Codex executable.}"
 : "${OPENLINKER_TEST_NATIVE_CLAUDE_BIN:?Set the pinned official Claude executable.}"
 export GOWORK=off
-node --test scripts/native-sandbox-runner.test.mjs
+node --test scripts/native-sandbox-runner.test.mjs tools/native-sandbox/runtime.test.mjs
 native_test_log=$(mktemp)
 trap 'rm -f "$native_test_log"' EXIT
 go test -race -count=1 -v ./pkg/adapters/sessionsandbox ./pkg/adapters/providerprocess ./pkg/adapters/codexturn ./pkg/adapters ./internal/agentnode | tee "$native_test_log"

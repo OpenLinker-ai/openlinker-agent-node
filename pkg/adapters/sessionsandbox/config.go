@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const RuntimeVersion = "0.0.76"
+const RuntimeVersion = "0.0.77"
 
 // Config is experimental and opt-in. Existing native workspaces and personal client histories
 // are never imported. Namespace must identify the trusted Core installation.

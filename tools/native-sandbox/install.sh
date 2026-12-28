@@ -5,4 +5,5 @@ node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<20 || a=
 # Install only when the operator explicitly runs this installer. Both direct
 # and transitive packages come from the adjacent lock; no lifecycle scripts.
 npm ci --prefix "$bundle_dir" --ignore-scripts --no-audit --no-fund
-printf 'Sandbox runtime installed from the bundled lock. Set OPENLINKER_AGENT_NODE_SESSION_SANDBOX_BIN to %s/node_modules/.bin/srt\n' "$bundle_dir"
+node --test "$bundle_dir/runtime.test.mjs"
+printf 'Legacy test fixture verified. Set OPENLINKER_TEST_NATIVE_SANDBOX_BIN to %s/node_modules/.bin/srt for the compatibility tests.\n' "$bundle_dir"
