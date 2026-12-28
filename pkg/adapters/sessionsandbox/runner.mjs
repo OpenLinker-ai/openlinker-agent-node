@@ -2,13 +2,11 @@
 // no npm resolution, personal settings, shell startup file or dynamic control
 // channel is used during a Run.
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 
-// Decode only the exact argv quoting emitted by SRT 0.0.76's quote(). This is
-// deliberately not a shell parser: expansions/operators/new quoting formats
-// cause a closed failure instead of evaluating host-side command text.
 export function quotedArgv(text) {
   const args = [];
   let value = '', active = false;
@@ -70,14 +68,22 @@ export function linuxCommand(wrapped) {
   return argv;
 }
 
+export function verifyRuntime(runtimeEntry) {
+  const dir = path.dirname(runtimeEntry);
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, '../package.json'), 'utf8'));
+  if (manifest.name !== '@anthropic-ai/sandbox-runtime' || manifest.version !== '0.0.77') throw new Error('sandbox runtime version mismatch');
+  const fromPolicy = createRequire(path.join(dir, 'sandbox/sandbox-config.js'));
+  const zod = fromPolicy('zod/package.json');
+  if (zod.name !== 'zod' || zod.version !== '4.6.7') throw new Error('sandbox Zod version mismatch');
+}
+
 async function main() {
   const [runtimeEntry, policy, bin, ...args] = process.argv.slice(2);
   if (!runtimeEntry || !policy || !bin) throw new Error('missing sandbox launch arguments');
   const [major,minor] = process.versions.node.split('.').map(Number);
   if (major < 20 || major === 20 && minor < 11) throw new Error('Node 20.11+ is required');
+  verifyRuntime(runtimeEntry);
   const dir = path.dirname(runtimeEntry);
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir,'../package.json'),'utf8'));
-  if (manifest.name !== '@anthropic-ai/sandbox-runtime' || manifest.version !== '0.0.76') throw new Error('sandbox runtime version mismatch');
   const { SandboxManager, SandboxRuntimeConfigSchema } = await import(pathToFileURL(path.join(dir,'index.js')).href);
   const { quote } = await import(pathToFileURL(path.join(dir,'utils/shell-quote.js')).href);
   try {

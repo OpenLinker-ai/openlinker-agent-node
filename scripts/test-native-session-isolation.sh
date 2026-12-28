@@ -9,7 +9,7 @@ fi
 : "${OPENLINKER_TEST_NATIVE_CLAUDE_BIN:?Set the pinned official Claude executable.}"
 : "${OPENLINKER_TEST_NATIVE_GEMINI_BIN:?Set the pinned official Gemini CLI executable.}"
 export GOWORK=off
-node --test scripts/native-sandbox-runner.test.mjs
+node --test scripts/native-sandbox-runner.test.mjs tools/native-sandbox/runtime.test.mjs
 native_test_log=$(mktemp)
 trap 'rm -f "$native_test_log"' EXIT
 packages=(

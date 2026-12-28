@@ -4,5 +4,8 @@
   "version": "1.0.0",
   "description": "Pinned optional OS sandbox dependency for Agent Node native session isolation",
   "engines": { "node": ">=20.11.0" },
-  "dependencies": { "@anthropic-ai/sandbox-runtime": "0.0.76" }
+  "dependencies": { "@anthropic-ai/sandbox-runtime": "0.0.77" },
+  "overrides": {
+    "@anthropic-ai/sandbox-runtime@0.0.77": { "zod": "4.6.7" }
+  }
 }
