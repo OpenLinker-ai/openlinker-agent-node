@@ -20,6 +20,7 @@ import (
 type NativeAdapter struct {
 	invitedCallerPolicy
 	policy              hostpolicy.Options
+	preparedPolicy      hostpolicy.Options
 	protected           atomic.Pointer[hostpolicy.Support]
 	interactionFeatures atomic.Pointer[[]string]
 	Config              agentexec.ProviderConfig
@@ -39,6 +40,22 @@ func (adapter *NativeAdapter) configuration() (agentexec.ProviderConfig, error) 
 		}
 		adapter.preparedConfig, adapter.configErr = prepareNativeCredentials(adapter.Config)
 		adapter.preparedConfig.DelegationBatch = adapter.policy.Batch
+		adapter.preparedPolicy = adapter.policy
+		if adapter.configErr == nil && adapter.policy.ReadOnly.Enabled() {
+			cfg := &adapter.preparedConfig
+			if cfg.Env == nil {
+				cfg.Env = os.Environ()
+			}
+			base := cfg.CodexBaseURL
+			if cfg.Provider == "claude" {
+				base = cfg.ClaudeBaseURL
+			}
+			adapter.preparedPolicy, adapter.configErr = adapter.policy.Bind(hostpolicy.Profile{
+				Provider: cfg.Provider, Executable: cfg.Bin, Workspace: cfg.Workspace, Model: cfg.Model, Endpoint: base, Environment: cfg.Env,
+				Additional: base == "" || !ordinaryCredentialPresent(cfg.Provider, cfg.Env) || cfg.SessionReuse || cfg.SessionIsolation.Enabled() || cfg.WebSearch || cfg.CodexImageInput || cfg.CodexFileInput || cfg.CodexContinueOnMaxMessages || len(cfg.EnvAllowlist) > 0,
+			})
+			cfg.Original = adapter.preparedPolicy.Source
+		}
 	})
 	return adapter.preparedConfig, adapter.configErr
 }
@@ -97,7 +114,7 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if config.SessionIsolation.Enabled() {
 		profile = "native"
 	}
-	protected, err := adapter.policy.Prepare(ctx, "node_readonly_v1", config.Provider, version, profile, config.DelegationTargets)
+	protected, err := adapter.preparedPolicy.Prepare(ctx, "node_readonly_v1", config.Provider, version, profile, config.DelegationTargets)
 	if err != nil {
 		return err
 	}
@@ -108,6 +125,9 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 
 func (adapter *NativeAdapter) RuntimeFeatures() []string {
 	features := skillpackages.Features(adapter.Config.Provider)
+	if adapter.policy.ReadOnly.Enabled() {
+		features = nil
+	}
 	// Startup preflight fails explicitly; transient failures must not shrink an enrolled feature set.
 	features = append(features, agentdelegation.Feature, openlinker.RuntimeDelegatedRunReadFeature)
 	if supported := adapter.interactionFeatures.Load(); supported != nil {

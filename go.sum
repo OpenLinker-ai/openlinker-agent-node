@@ -1,5 +1,5 @@
-github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261230073859-c40667bbf059 h1:4Zt97l+c2bAdLvEFAQRbMFlRkm4hHx6vUde09ysgvzc=
-github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261230073859-c40667bbf059/go.mod h1:quh//vU/adqmssnZc9vOnlrXPquzSqXfVEW3z6Vswp4=
+github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261230105406-9879f1cffee8 h1:jEWLWpQ/+zCi9AHJ7d5YgebrzCfnr81RmpdHNL4JEQI=
+github.com/OpenLinker-ai/openlinker-go v0.2.1-0.20261230105406-9879f1cffee8/go.mod h1:quh//vU/adqmssnZc9vOnlrXPquzSqXfVEW3z6Vswp4=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=

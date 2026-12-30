@@ -51,7 +51,17 @@ func NextHost(t *testing.T, run func(context.Context, NextHostConfig, map[string
 	var h NextHostConfig
 	decoder := json.NewDecoder(io.LimitReader(os.Stdin, 256<<10))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&h) != nil || !fixtureEndpoint(h.Platform) || h.ProviderURL != "" && !fixtureEndpoint(h.ProviderURL) ||
+	if decoder.Decode(&h) != nil {
+		t.Fatal("invalid local host configuration")
+	}
+	if host := os.Getenv("OPENLINKER_TEST_NATIVE_ENROLLMENT"); host != "" {
+		if decoder.Decode(new(any)) != io.EOF {
+			t.Fatal("unexpected data after enrollment")
+		}
+		proveNativeHost(t, host, h)
+		return
+	}
+	if !fixtureEndpoint(h.Platform) || h.ProviderURL != "" && !fixtureEndpoint(h.ProviderURL) ||
 		h.Mode != "pull" && h.Mode != "ws" || h.Token == "" || h.Agent == "" || h.Node == "" {
 		t.Fatal("invalid local production host parameters")
 	}
@@ -70,37 +80,7 @@ func NextHost(t *testing.T, run func(context.Context, NextHostConfig, map[string
 		h.Provider = "http"
 		env["OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE"] = h.Source
 	case "session", "child":
-		if h.ProviderURL == "" {
-			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch r.Method + " " + r.URL.Path {
-				case "GET /v1/models/isolated-test":
-					fmt.Fprint(w, `{"id":"isolated-test"}`)
-				case "POST /v1/chat/completions":
-					if _, err := io.Copy(io.Discard, r.Body); err != nil {
-						w.WriteHeader(400)
-						return
-					}
-					fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"isolated result"}}]}`)
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			t.Cleanup(model.Close)
-			h.ProviderURL = model.URL
-		}
-		if h.EvidenceDir == "" {
-			h.EvidenceDir = filepath.Join(t.TempDir(), "readonly")
-		}
-		env["OPENLINKER_AGENT_READONLY_BASE_URL"] = h.ProviderURL + "/v1"
-		env["OPENLINKER_AGENT_READONLY_ROOT"] = h.EvidenceDir
-		env["OPENLINKER_AGENT_READONLY_MODEL"] = "isolated-test"
-		if h.Role == "session" {
-			env["OPENLINKER_AGENT_FRESH_SESSIONS"] = "true"
-			env["OPENLINKER_AGENT_PROPOSAL_FILES"] = "true"
-		} else {
-			env["OPENLINKER_AGENT_DELEGATION_READONLY"] = "true"
-		}
+		prepareNativeHost(t, &h, env)
 	case "parent":
 		if h.ProviderURL != "" || len(h.Batch.Children) < 2 || len(h.Batch.Children) > 4 || h.Batch.RequestKey == "" {
 			t.Fatal("missing local approved batch")
@@ -109,7 +89,7 @@ func NextHost(t *testing.T, run func(context.Context, NextHostConfig, map[string
 	default:
 		t.Fatal("unsupported fixture role")
 	}
-	if h.Role != "artifact" {
+	if h.Role == "parent" {
 		prepareNextHost(t, &h)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 165*time.Second)

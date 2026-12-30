@@ -41,7 +41,7 @@ func TestNextReadonlyModelProbeEnvelope(t *testing.T) {
 			defer server.Close()
 			for _, channel := range []string{"node_readonly_v1", "plugin_readonly_v1"} {
 				config := Config{Fresh: true, Child: true, BaseURL: server.URL + "/v1", Root: filepath.Join(t.TempDir(), "isolated"), Model: "isolated-test"}
-				client, err := Open(t.Context(), config, channel)
+				client, err := legacyModelFixture(t.Context(), config, channel)
 				if tc.allowed && (err != nil || client == nil) || !tc.allowed && (err != errConfig || client != nil) {
 					t.Errorf("unexpected result for %s: %v", channel, err)
 				}
@@ -63,7 +63,7 @@ func TestNextReadonlyCompletionEnvelope(t *testing.T) {
 	for _, channel := range []string{"node_readonly_v1", "plugin_readonly_v1"} {
 		t.Run(channel, func(t *testing.T) {
 			p, c := nextModel(t)
-			client, err := Open(t.Context(), c, channel)
+			client, err := legacyModelFixture(t.Context(), c, channel)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestNextReadonlyChildOutputLimit(t *testing.T) {
 	for _, channel := range []string{"node_readonly_v1", "plugin_readonly_v1"} {
 		t.Run(channel, func(t *testing.T) {
 			p, c := nextModel(t)
-			client, err := Open(t.Context(), c, channel)
+			client, err := legacyModelFixture(t.Context(), c, channel)
 			if err != nil {
 				t.Fatal(err)
 			}

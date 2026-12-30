@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentprompt"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 )
 
 type ProviderConfig struct {
+	Original       *agentprompt.Source `json:"-"`
 	interactions   agentdelegation.Interactions
 	boundMCPTools  []agentdelegation.BoundTool
 	boundMCPDigest string

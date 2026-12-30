@@ -95,7 +95,7 @@ func nextRequest() Request {
 
 func nextOpen(t *testing.T, c Config) *Client {
 	t.Helper()
-	client, err := Open(t.Context(), c, "node_readonly_v1")
+	client, err := legacyModelFixture(t.Context(), c, "node_readonly_v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func TestNextReadOnlyIsolationAndPreflight(t *testing.T) {
 	for _, root := range []string{"", "relative", other, alias} {
 		x := c
 		x.Root = root
-		if _, err := Open(t.Context(), x, "node_readonly_v1"); err == nil {
+		if _, err := legacyModelFixture(t.Context(), x, "node_readonly_v1"); err == nil {
 			t.Errorf("unsafe evidence root accepted")
 		}
 	}
@@ -535,7 +535,7 @@ func TestNextReadOnlyIsolationAndPreflight(t *testing.T) {
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, external.URL, 307) }))
 	defer redirect.Close()
 	c.BaseURL = redirect.URL + "/v1"
-	if _, err := Open(t.Context(), c, "plugin_readonly_v1"); err == nil || hits.Load() != 0 {
+	if _, err := legacyModelFixture(t.Context(), c, "plugin_readonly_v1"); err == nil || hits.Load() != 0 {
 		t.Error("redirect followed")
 	}
 }

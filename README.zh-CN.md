@@ -223,7 +223,7 @@ Claude Code 2.1.358 实例，设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off
 
 | 环境变量 | 设为 `true` 后的能力 |
 | --- | --- |
-| `OPENLINKER_AGENT_FRESH_SESSIONS` | 通过专用模型端点接受 Core 绑定的封闭会话。 |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | 通过隔离的原生 Agent 接受 Core 绑定的封闭会话。 |
 | `OPENLINKER_AGENT_PROPOSAL_FILES` | 按顺序接收只读材料，须同时开启受保护会话。 |
 | `OPENLINKER_AGENT_DELEGATION_READONLY` | 接受批次中的只读子运行，专用通道仅传已核准的消息。 |
 | `OPENLINKER_AGENT_DELEGATION_BATCH` | 为已获批准的原生父运行提供三个批次工具。`OPENLINKER_AGENT_NODE_DELEGATION_TARGETS` 需给出 2 至 32 个互异 UUID 的 JSON 数组。 |
@@ -235,16 +235,45 @@ Claude Code 2.1.358 实例，设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off
 每次最多 30 秒并受尝试剩余时限约束。汇合待核时 SDK 保留同一父结果。只开子能力的
 实例不能当父实例，双开时额外声明 `delegation_parent.v1`。
 
-会话和只读子运行需要专用端点。
+会话和只读子运行须经操作员批准，普通与隔离执行使用同一 Agent。
+在 `OPENLINKER_AGENT_NODE_CODEX_` 或 `OPENLINKER_AGENT_NODE_CLAUDE_` 后接
+`BIN`、`WORKSPACE` 和 `MODEL`，指定原生 arm64 二进制绝对路径、工作目录绝对路径及模型。
+启动时核对命令摘要、版本和沙箱，脚本及未验证版本不能登记。仅承接父任务的配置不变。
 
 | 变量 | 配置 |
 | --- | --- |
-| `OPENLINKER_AGENT_READONLY_BASE_URL` | 由运营者控制、以 `/v1` 结尾的 HTTPS 地址，不含账号、查询或片段。无密钥的本机合成验收可用 `http://127.0.0.1:端口/v1`。 |
-| `OPENLINKER_AGENT_READONLY_MODEL` | 精确模型标识，启动时通过 `GET /v1/models/{id}` 核验。 |
+| `OPENLINKER_AGENT_INSTRUCTION_FILE` | 工作目录下获批准的 `AGENTS.md`（Codex）或 `CLAUDE.md`（Claude）绝对路径。 |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | 普通模型服务以 `/v1` 结尾的 HTTPS 地址。与 `OPENLINKER_AGENT_NODE_CODEX_BASE_URL` 完全相同，或去掉 `/v1` 后与 `OPENLINKER_AGENT_NODE_CLAUDE_BASE_URL` 相同。 |
+| `OPENLINKER_AGENT_READONLY_MODEL` | 与普通 Agent 完全相同的模型标识。 |
 | `OPENLINKER_AGENT_READONLY_ROOT` | 运行用户拥有的独立绝对路径，权限 0700，父目录已存在。放在普通提供方工作区外，重启时保留。 |
 | `OPENLINKER_AGENT_READONLY_KEY_FILE` | 可选的 HTTPS 专用凭据文件，只允当前用户访问，凭据应仅可调用该模型。 |
 
-专用通道以 `store:false` 向 `POST /v1/chat/completions` 发起单次非流式推理，
+保留普通命令的 `CODEX_API_KEY`、`ANTHROPIC_API_KEY` 或 `ANTHROPIC_API_KEY_FILE`。
+Claude 使用显式 API 认证，受保护通道只用其专用凭据。设置
+`OPENLINKER_SKILL_PACKAGES_DISABLED=true`，在上述提供方前缀后设置
+`WEB_SEARCH=false` 和 `SESSION_REUSE=false`。Codex 另设
+`OPENLINKER_AGENT_NODE_CODEX_IMAGE_INPUT=false` 和
+`OPENLINKER_AGENT_NODE_CODEX_FILE_INPUT=false`。保持自动续写、环境透传、代理及其他指令来源关闭。
+
+使用一份非空、最多 32 KiB 的 UTF-8 原指令。目录和文件归运行用户所有，禁止组和他人写入。
+软链、包含其他文件的语法（含 `@`）、项目或用户额外规则、技能和冲突设置会阻止登记。
+先确认原文可提交给模型。两个入口都把同一原文交给 Codex 开发者指令或 Claude 系统提示。
+使用前复核来源，变更后先排空再登记。旧绑定或缺失绑定不能续跑受保护任务。
+
+登记前，以运行用户在目标机器上按拟启用的完整配置执行
+`openlinker-agent-node --native-binding`，不附加其他参数。Codex 和 Claude
+这两种配置都只在专门登记的实例上设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`。
+这会关闭普通原生会话隔离。依赖宿主登录或受邀调用的既有 Agent 保留原默认设置。
+受保护通道自行隔离原生命令，不恢复普通会话。
+
+按上文使用显式 API 认证，无需提供平台凭据。命令在本机检查普通 CLI、指令来源和受保护沙箱，
+执行本地测试交互，可能初始化私有只读根目录。它不联系 Core 或模型服务，不启动 Worker，
+也不能验证远端访问权限。成功时标准输出只有一行，由 `native_binding.v1.` 和 64 位小写
+十六进制组成。失败返回非零状态，标准输出为空。在 Core 核准前逐项复核配置和输出值，
+变更服务、模型、指令或受保护能力后重新检查。仅执行该命令不会授权任务。
+
+启动时在本机验证隔离命令。每轮授权后只发一次非流式请求，Codex 以 `store:false`
+调用 `POST /v1/responses`，Claude 调用 `POST /v1/messages`。
 端点应关闭服务端动作、检索和记忆，登记前核对第三方留存策略。宿主不发送原生会话、
 工具、路径、浏览器状态、平台凭据或旧响应引用。仅接受一条完整助手文本。
 会话回复和每条用户消息分别限 4000 个 Unicode 字符。历史仅取 Core 核准的同根纯文本对话，

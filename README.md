@@ -307,7 +307,7 @@ Worker data directory or remove the spool when changing features.
 
 | Environment variable | Effect when set to `true` |
 | --- | --- |
-| `OPENLINKER_AGENT_FRESH_SESSIONS` | Accept a Core-bound, sealed conversation through the dedicated inference endpoint. |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | Accept a Core-bound, sealed conversation with an isolated native Agent. |
 | `OPENLINKER_AGENT_PROPOSAL_FILES` | Accept ordered read-only materials. Also requires fresh sessions. |
 | `OPENLINKER_AGENT_DELEGATION_READONLY` | Accept only the approved child message on the dedicated inference path for batch children. |
 | `OPENLINKER_AGENT_DELEGATION_BATCH` | Offer three batch tools to an authorized native parent. Requires two to 32 distinct UUIDs in `OPENLINKER_AGENT_NODE_DELEGATION_TARGETS`. |
@@ -323,17 +323,61 @@ attempt budget. A pending join keeps the original parent result in the SDK
 spool. A child-only instance cannot serve a parent. A dual-role instance
 also advertises `delegation_parent.v1`.
 
-For sessions and read-only children, configure all of the following.
+For sessions and read-only children, approve the **same Agent** for ordinary
+and isolated execution. Use the matching arm64 native binary, an absolute
+workspace and an explicit model under `OPENLINKER_AGENT_NODE_CODEX_` or
+`OPENLINKER_AGENT_NODE_CLAUDE_` with suffixes `BIN`, `WORKSPACE` and `MODEL`.
+The host checks the exact binary digest, version and sandbox at startup.
+Scripts and unsupported builds cannot enroll. A parent-only enrollment
+keeps its existing startup requirements.
 
 | Setting | Required value |
 | --- | --- |
-| `OPENLINKER_AGENT_READONLY_BASE_URL` | An operator-controlled HTTPS origin ending in `/v1`, without embedded credentials, queries or fragments. A loopback fixture may use `http://127.0.0.1:PORT/v1` without a key. |
-| `OPENLINKER_AGENT_READONLY_MODEL` | Exact model ID, checked at startup with `GET /v1/models/{id}`. |
+| `OPENLINKER_AGENT_INSTRUCTION_FILE` | Absolute path to the approved `AGENTS.md` (Codex) or `CLAUDE.md` (Claude) in that workspace. |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | The ordinary model service's HTTPS origin ending in `/v1`. Set `OPENLINKER_AGENT_NODE_CODEX_BASE_URL` to this exact URL or `OPENLINKER_AGENT_NODE_CLAUDE_BASE_URL` to the same origin without `/v1`. |
+| `OPENLINKER_AGENT_READONLY_MODEL` | The ordinary Agent's exact model ID. |
 | `OPENLINKER_AGENT_READONLY_ROOT` | Dedicated absolute directory, mode 0700, owned by the Runtime user. Its parent must exist. Keep it outside provider workspaces and preserve it across restarts. |
 | `OPENLINKER_AGENT_READONLY_KEY_FILE` | Optional owner-only regular secret file for HTTPS. Use a credential restricted to this model endpoint. |
 
-The dedicated channel sends a single non-streaming `POST /v1/chat/completions`
-with `store:false`. Use an endpoint configured for stateless inference with no
+Keep the ordinary credential in `CODEX_API_KEY`, `ANTHROPIC_API_KEY` or
+`ANTHROPIC_API_KEY_FILE` as appropriate. Claude uses explicit API authentication.
+The protected channel only uses its own credential. Set
+`OPENLINKER_SKILL_PACKAGES_DISABLED=true`, provider `WEB_SEARCH=false` and
+`SESSION_REUSE=false`. For Codex also set
+`OPENLINKER_AGENT_NODE_CODEX_IMAGE_INPUT=false` and
+`OPENLINKER_AGENT_NODE_CODEX_FILE_INPUT=false`. Leave continuation,
+environment passthrough, proxies and other instruction sources disabled.
+
+Use one nonempty, owner-controlled UTF-8 instruction file of at most 32 KiB.
+The directory and file must be owned by the Runtime user and must disallow
+group or other writes. Symlinks, includes (including `@`), extra project or
+user rules, skills and conflicting settings prevent enrollment. Verify that
+the file is suitable for submission to the model. Both paths load the same
+original text as Codex developer instructions or a Claude system prompt.
+The host checks for changes before each use. Drain and re-enroll after a
+change. A stale or absent native binding cannot resume protected work.
+
+Before enrollment, run `openlinker-agent-node --native-binding` on the target
+machine as the Runtime user with exactly the intended settings. Use no other
+arguments. Both the Codex and Claude profiles above require
+`OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` only on the dedicated enrollment.
+This disables ordinary native session isolation there. Keep that default on
+existing Agents that rely on host login or invited callers. The protected
+channel runs its own isolated command and never restores ordinary sessions.
+
+Use explicit API authentication as described above. Omit platform credentials.
+The command checks the ordinary CLI, instruction source and protected sandbox
+locally, including a local test exchange. It can initialize the private
+read-only root. It does not contact Core or the model service, start a Worker,
+or validate remote access. Success prints one line, `native_binding.v1.`
+followed by 64 lowercase hexadecimal digits. Failure exits nonzero with empty
+stdout. Review the exact settings and this value before approving it in Core.
+Changing the service, model, instructions or protected features requires a
+new check. A successful check does not authorize work.
+
+Startup tests an isolated command locally. Each authorized turn sends one
+non-streaming request to `POST /v1/responses` with `store:false` for Codex
+or `POST /v1/messages` for Claude. Use stateless inference with no
 server-side actions, retrieval or memory. Review its retention policy before
 enrollment. The client sends no native sessions, tools, file paths, browser state,
 platform credentials or previous response handles. It accepts one completed

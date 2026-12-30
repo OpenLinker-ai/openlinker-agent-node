@@ -105,7 +105,10 @@ func TestNextNodeEnrollment(t *testing.T) {
 					}
 					err = n.Adapter.(interface{ Preflight(context.Context) error }).Preflight(t.Context())
 				}
-				want := slices.Contains([]string{"off", "dual", "parent", "session", "files", "child"}, mode)
+				want := mode == "off" || mode == "parent"
+				if probes.Load() != 0 {
+					t.Error("unverified command contacted the standalone model")
+				}
 				if (err == nil) != want {
 					t.Fatalf("preflight mode %s: %v", mode, err)
 				}
@@ -120,9 +123,6 @@ func TestNextNodeEnrollment(t *testing.T) {
 					if slices.Contains(features, feature) != enabled {
 						t.Errorf("wrong %s readiness %v", feature, features)
 					}
-				}
-				if (probes.Load() == 1) != (mode == "dual" || mode == "child" || mode == "files" || mode == "session") {
-					t.Errorf("probes %d", probes.Load())
 				}
 			})
 		}

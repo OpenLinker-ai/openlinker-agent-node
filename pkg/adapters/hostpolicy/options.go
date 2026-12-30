@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentprompt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/readonly"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
@@ -14,14 +15,33 @@ import (
 const ArtifactSourceEnv = "OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE"
 
 type Options struct {
-	Batch    bool
-	ReadOnly readonly.Config
+	Batch           bool
+	ReadOnly        readonly.Config
+	Source          *agentprompt.Source `json:"-"`
+	ClaudeBaseURL   string              `json:"-"`
+	instructionFile string
+	disableSkills   bool
 }
 
 type Support struct {
 	Batch    bool
 	Client   *readonly.Client
 	Features []string
+}
+
+func (o Options) VerifiedBinding(channel string, support *Support) (string, error) {
+	if support == nil || support.Client == nil || o.Source == nil || o.Source.Verify() != nil {
+		return "", errOriginal
+	}
+	token, ok := openlinker.RuntimeNativeIsolationBinding(support.Features)
+	if !ok || token != support.Client.NativeBinding() {
+		return "", errOriginal
+	}
+	current, err := readonly.NativeBinding(o.ReadOnly, channel)
+	if err != nil || current != token {
+		return "", errOriginal
+	}
+	return token, nil
 }
 
 func FromEnv(get func(string) string) (Options, error) {
@@ -44,6 +64,9 @@ func FromEnv(get func(string) string) (Options, error) {
 		}
 	}
 	if opts.ReadOnly.Enabled() {
+		opts.instructionFile = get("OPENLINKER_AGENT_INSTRUCTION_FILE")
+		opts.disableSkills, _ = strconv.ParseBool(get("OPENLINKER_SKILL_PACKAGES_DISABLED"))
+		opts.ClaudeBaseURL = get("OPENLINKER_AGENT_CLAUDE_BASE_URL")
 		opts.ReadOnly.Root = get("OPENLINKER_AGENT_READONLY_ROOT")
 		opts.ReadOnly.BaseURL = get("OPENLINKER_AGENT_READONLY_BASE_URL")
 		opts.ReadOnly.Model = get("OPENLINKER_AGENT_READONLY_MODEL")
@@ -66,6 +89,9 @@ func (o Options) Check(provider, version, profile string, targets []string) erro
 	if profile != "" && profile != "standard" || !agentdelegation.VerifiedProvider(provider, version) {
 		return errors.New("protected execution requires a verified standard provider")
 	}
+	if o.ReadOnly.Enabled() && (o.Source == nil || o.ReadOnly.Native.Provider != provider || o.ReadOnly.Native.Version != version || o.Source.Verify() != nil) {
+		return errOriginal
+	}
 	if o.Batch && (len(targets) < 2 || agentdelegation.ValidateTargets(targets) != nil) {
 		return errors.New("batch delegation requires at least two allowed targets")
 	}
@@ -86,6 +112,10 @@ func (o Options) Prepare(ctx context.Context, channel, provider, version, profil
 			return nil, err
 		}
 		s.Client = client
+		s.Features = append(s.Features, openlinker.RuntimeNativeIsolationFeature, client.NativeBinding())
+		if _, valid := openlinker.RuntimeNativeIsolationBinding(s.Features); !valid {
+			return nil, errOriginal
+		}
 	}
 	if o.ReadOnly.Fresh {
 		s.Features = append(s.Features, openlinker.RuntimeFreshSessionFeature)

@@ -98,6 +98,12 @@ func (provider ClaudeProvider) Run(ctx context.Context, run RunContext) (resultV
 	var successfulResumeSessionID string
 	for attempt := 0; attempt < 2; attempt++ {
 		args := claudeArguments(config, permission, sessionID)
+		if config.Original != nil {
+			if err := config.Original.Verify(); err != nil {
+				return openlinker.RuntimeResult{}, err
+			}
+			args = append(args, config.Original.Claude()...)
+		}
 		attemptCtx, stopAttempt := context.WithCancel(requestCtx)
 		var command *exec.Cmd
 		if config.sandbox != nil {
@@ -233,6 +239,9 @@ func claudeAuthFailedResult(reported string) openlinker.RuntimeResult {
 
 func claudeArguments(config ProviderConfig, permission, sessionID string) []string {
 	args := []string{"--safe-mode", "--no-chrome", "--disable-slash-commands"}
+	if config.Original != nil {
+		args[0] = "--bare"
+	}
 	if config.sandbox != nil {
 		if len(config.boundMCPTools) > 0 || config.interactions.OffersQuestion() {
 			args = claudepolicy.MCPArgs(claudeRunMCPConfig(config), config.toolPolicy.claude, nativeClaudeTools(config))

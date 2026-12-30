@@ -30,6 +30,13 @@ func TestNextProductionHost(t *testing.T) {
 		env[prefix+"_MODEL"] = h.Model
 		env[prefix+"_WORKSPACE"] = h.Workspace
 		env[prefix+"_WEB_SEARCH"] = "false"
+		if h.Role == "session" || h.Role == "child" {
+			t.Setenv("CODEX_API_KEY", env["CODEX_API_KEY"])
+			t.Setenv("ANTHROPIC_API_KEY", env["ANTHROPIC_API_KEY"])
+			t.Setenv("ANTHROPIC_API_KEY_FILE", "")
+			env["OPENLINKER_AGENT_NODE_CODEX_IMAGE_INPUT"] = "false"
+			env["OPENLINKER_AGENT_NODE_CODEX_FILE_INPUT"] = "false"
+		}
 		if len(h.Targets) != 0 {
 			raw, _ := json.Marshal(h.Targets)
 			env["OPENLINKER_AGENT_NODE_DELEGATION_TARGETS"] = string(raw)
@@ -41,6 +48,9 @@ func TestNextProductionHost(t *testing.T) {
 		n.Logger = log.New(io.Discard, "", 0)
 		if h.Provider == "codex" {
 			n.Adapter.(*CodexAdapter).BaseURL = h.ModelBase
+		}
+		if h.Provider == "claude" && (h.Role == "session" || h.Role == "child") {
+			n.Adapter.(*NativeAdapter).Config.ClaudeBaseURL = h.ProviderURL
 		}
 		return n.Start(ctx)
 	})

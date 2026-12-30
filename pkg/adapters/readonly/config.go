@@ -40,6 +40,7 @@ var (
 )
 
 type Config struct {
+	Native  NativeConfig
 	Fresh   bool
 	Files   bool
 	Child   bool
@@ -81,6 +82,8 @@ func (c Config) Validate() error {
 }
 
 type Client struct {
+	binding  string
+	infer    func(context.Context, completion, int) (string, error)
 	config   Config
 	channel  string
 	key      string
@@ -90,6 +93,28 @@ type Client struct {
 }
 
 func Open(ctx context.Context, cfg Config, channel string) (*Client, error) {
+	if ctx.Err() != nil {
+		return nil, errConfig
+	}
+	binding, err := NativeBinding(cfg, channel)
+	if err != nil {
+		return nil, errConfig
+	}
+	c, err := openStore(ctx, cfg, channel)
+	if err != nil {
+		return nil, err
+	}
+	c.binding = binding
+	trial, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := c.probeNative(trial); err != nil {
+		return nil, errConfig
+	}
+	c.infer = c.nativeTurn
+	return c, nil
+}
+
+func openStore(ctx context.Context, cfg Config, channel string) (*Client, error) {
 	if cfg.Validate() != nil || channel != "node_readonly_v1" && channel != "plugin_readonly_v1" || ctx.Err() != nil {
 		return nil, errConfig
 	}
@@ -111,19 +136,6 @@ func Open(ctx context.Context, cfg Config, channel string) (*Client, error) {
 	if !c.prepareRoot() {
 		return nil, errConfig
 	}
-	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	raw, err := c.exchange(probe, http.MethodGet, "/models/"+cfg.Model, nil, 64<<10)
-	fields, ok := wirejson.Fields(raw)
-	var model string
-	if err != nil || !ok || json.Unmarshal(fields["id"], &model) != nil || model != cfg.Model {
-		return nil, errConfig
-	}
-	for name, value := range fields {
-		if strings.EqualFold(name, "error") && string(value) != "null" {
-			return nil, errConfig
-		}
-	}
 	return c, nil
 }
 
@@ -137,7 +149,14 @@ func (c *Client) exchange(ctx context.Context, method, route string, body []byte
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if c.key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.key)
+		if c.config.Native.Provider == "claude" {
+			req.Header.Set("X-Api-Key", c.key)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+c.key)
+		}
+	}
+	if c.config.Native.Provider == "claude" {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
 	var written atomic.Bool
 	if method == http.MethodPost {

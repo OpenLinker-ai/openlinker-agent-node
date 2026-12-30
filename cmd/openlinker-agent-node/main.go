@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/internal/agentnode"
@@ -15,6 +16,22 @@ import (
 
 func main() {
 	logger := log.New(os.Stderr, "", log.LstdFlags)
+	for _, arg := range os.Args[1:] {
+		if arg != "--native-binding" && !strings.HasPrefix(arg, "--native-binding=") {
+			continue
+		}
+		if len(os.Args) != 2 || arg != "--native-binding" {
+			logger.Fatal("native binding unavailable")
+		}
+		token, err := agentnode.NativeBinding(context.Background(), os.Getenv)
+		if err != nil {
+			logger.Fatal("native binding unavailable")
+		}
+		if _, err := fmt.Fprintln(os.Stdout, token); err != nil {
+			logger.Fatal("native binding output failed")
+		}
+		return
+	}
 	if len(os.Args) > 1 {
 		if os.Args[1] == "runtime-credential" {
 			if err := prepareCredentialCommand(os.Args[2:], os.Stdout, os.Stderr); err != nil {

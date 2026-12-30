@@ -2,7 +2,6 @@ package readonly
 
 import (
 	"context"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -46,25 +45,6 @@ const (
 	sessionTextLimit  = 4000
 	childSummaryLimit = 16000
 )
-
-type nullOnly struct{}
-
-func (*nullOnly) UnmarshalJSON(raw []byte) error {
-	if string(raw) != "null" {
-		return errModel
-	}
-	return nil
-}
-
-type emptyToolCalls struct{}
-
-func (*emptyToolCalls) UnmarshalJSON(raw []byte) error {
-	var calls []json.RawMessage
-	if json.Unmarshal(raw, &calls) != nil || len(calls) != 0 {
-		return errModel
-	}
-	return nil
-}
 
 func validText(text string) bool {
 	return validTextLimit(text, sessionTextLimit)
@@ -115,8 +95,14 @@ func (r Request) validate(c Config) (string, bool) {
 }
 
 func (c *Client) Execute(ctx context.Context, r Request) (string, error) {
-	if c == nil || ctx.Err() != nil {
+	if c == nil || c.infer == nil || ctx.Err() != nil {
 		return "", errRequest
+	}
+	if c.binding != "" {
+		current, err := NativeBinding(c.config, c.channel)
+		if err != nil || current != c.binding || ctx.Err() != nil {
+			return "", errRequest
+		}
 	}
 	text, ok := r.validate(c.config)
 	if !ok {
@@ -135,7 +121,7 @@ func (c *Client) Execute(ctx context.Context, r Request) (string, error) {
 	}
 	pieces := []part{{Type: "text", Text: text}}
 	if s := r.Session; s != nil {
-		proof := c.fingerprint(c.channel, c.config.BaseURL, c.config.Model, digest([]byte(c.key)), r.Attempt.AgentID, r.Attempt.NodeID, r.Principal,
+		proof := c.fingerprint(c.channel, c.config.BaseURL, c.config.Model, c.binding, digest([]byte(c.key)), r.Attempt.AgentID, r.Attempt.NodeID, r.Principal,
 			s.RootRef, s.IsolationRef, strconv.FormatInt(s.PolicyVersion, 10))
 		if r.Confirm(ctx, proof, c.channel) != nil || ctx.Err() != nil {
 			return "", errRequest
@@ -151,34 +137,7 @@ func (c *Client) Execute(ctx context.Context, r Request) (string, error) {
 		}
 	}
 	payload.Messages = append(payload.Messages, message{Role: "user", Content: pieces})
-	body, err := json.Marshal(payload)
-	if err != nil || ctx.Err() != nil {
-		return "", errRequest
-	}
-	raw, err := c.exchange(ctx, "POST", "/chat/completions", body, 256<<10)
-	if err != nil {
-		return "", err
-	}
-	var response struct {
-		Error   nullOnly `json:"error"`
-		Choices []struct {
-			Finish  string `json:"finish_reason"`
-			Message struct {
-				Role     string         `json:"role"`
-				Content  string         `json:"content"`
-				Calls    emptyToolCalls `json:"tool_calls"`
-				Function nullOnly       `json:"function_call"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(raw, &response) != nil || len(response.Choices) != 1 || response.Choices[0].Finish != "stop" {
-		return "", errModel
-	}
-	m := response.Choices[0].Message
-	if m.Role != "assistant" || !validTextLimit(m.Content, outputLimit) || ctx.Err() != nil {
-		return "", errModel
-	}
-	return m.Content, nil
+	return c.infer(ctx, payload, outputLimit)
 }
 
 func Protected(run openlinker.RuntimeContext) bool {

@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,18 @@ import (
 // Called after session isolation selects the actual readable workspace, before
 // the Provider process starts. Private package contents never enter task metadata.
 func loadSkillPackages(ctx context.Context, run RunContext, provider, workspace string, config ProviderConfig) (RunContext, error) {
+	if config.Original != nil {
+		if len(run.LoadedSkillPackages) > 0 {
+			return run, errors.New("additional skill source unavailable in native instruction profile")
+		}
+		if run.PackageSnapshot != nil {
+			snapshot, _, err := skillpackages.Decode(run.PackageSnapshot, provider)
+			if err != nil || snapshot.Bundles == nil || len(snapshot.Bundles) > 0 {
+				return run, errors.New("native instruction profile requires an empty skill package list")
+			}
+		}
+		return run, nil
+	}
 	environment := config.Env
 	if environment == nil {
 		environment = os.Environ()

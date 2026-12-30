@@ -28,6 +28,12 @@ func runCodexRPC(ctx context.Context, bin, workspace, sandbox, sessionID, prompt
 // The continuation turn sends text only; images stay in the thread history.
 func runCodexRPCTurn(ctx context.Context, bin, workspace, sandbox, sessionID, prompt string, images []string, persistent bool, config ProviderConfig, emit func(string, any) error) (threadID, final string, continued bool, err error) {
 	overrides := map[string]json.RawMessage{}
+	if config.Original != nil {
+		if err := config.Original.Verify(); err != nil {
+			return "", "", false, err
+		}
+		config.Original.Codex(overrides)
+	}
 	var before func(context.Context, *codexrpc.Client) error
 	if config.toolPolicy != nil && runtime.GOOS == "linux" {
 		before = func(_ context.Context, _ *codexrpc.Client) error {
