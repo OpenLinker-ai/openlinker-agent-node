@@ -6,6 +6,7 @@ import (
 	"time"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/hostpolicy"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 )
 
@@ -14,6 +15,7 @@ import (
 // Legacy Node session maps are not imported; Core history seeds a new session.
 type CodexAdapter struct {
 	invitedCallerPolicy
+	policy               hostpolicy.Options
 	SessionIsolation     sessionsandbox.Config
 	HostAuthConcurrency  string
 	CodexBin             string
@@ -48,7 +50,7 @@ type CodexAdapter struct {
 
 func (a *CodexAdapter) native() *NativeAdapter {
 	a.once.Do(func() {
-		a.adapter = &NativeAdapter{invitedCallerPolicy: a.invitedCallerPolicy, Config: agentexec.ProviderConfig{
+		a.adapter = &NativeAdapter{invitedCallerPolicy: a.invitedCallerPolicy, policy: a.policy, Config: agentexec.ProviderConfig{
 			Provider: "codex", Bin: a.CodexBin, Workspace: a.Workspace,
 			CodexBaseURL:        a.BaseURL,
 			SessionIsolation:    a.SessionIsolation,

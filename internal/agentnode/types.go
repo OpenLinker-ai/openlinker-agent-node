@@ -62,6 +62,7 @@ type HelperEndpoints struct {
 }
 
 type RunContext struct {
+	Batches           agentdelegation.Batches
 	Interactions      agentdelegation.Interactions
 	MCPSnapshot       any
 	PackageSnapshot   any

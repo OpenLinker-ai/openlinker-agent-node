@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/readonly"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 	"strings"
 )
@@ -32,6 +34,15 @@ func (handler Handler) Handle(ctx context.Context, assignment openlinker.Runtime
 			resultErr = nil
 		}
 	}()
+	if readonly.Protected(assignment) {
+		return openlinker.RuntimeResult{}, openlinker.ErrRuntimeFeatureUnavailable
+	}
+	if assignment.CanDelegateBatch() {
+		wrapper, ok := handler.Provider.(delegationProvider)
+		if !ok || !wrapper.config.DelegationBatch || wrapper.config.SessionIsolation.Enabled() {
+			return openlinker.RuntimeResult{}, openlinker.ErrRuntimeDelegationUnsupported
+		}
+	}
 	assignmentMetadata := map[string]any(assignment.Metadata)
 	metadata := make(map[string]any, len(assignmentMetadata))
 	for key, value := range assignmentMetadata {
@@ -40,6 +51,8 @@ func (handler Handler) Handle(ctx context.Context, assignment openlinker.Runtime
 		}
 	}
 	run := RunContext{
+		Batches:           agentdelegation.BatchesForAssignment(assignment),
+		Interactions:      agentdelegation.ForAssignment(assignment),
 		MCPSnapshot:       assignmentMetadata["_openlinker_mcp_bindings"],
 		RunID:             assignment.RunID,
 		AgentID:           assignment.AgentID,

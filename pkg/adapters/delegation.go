@@ -38,6 +38,9 @@ func withDelegation(provider Provider, config ProviderConfig) (Provider, error) 
 }
 
 func (provider delegationProvider) Run(ctx context.Context, run RunContext) (openlinker.RuntimeResult, error) {
+	if err := run.Batches.Validate(provider.config.DelegationBatch && !provider.config.SessionIsolation.Enabled(), run.Authority, provider.config.DelegationTargets); err != nil {
+		return openlinker.RuntimeResult{}, err
+	}
 	if err := run.Interactions.Validate(run.Authority != nil); err != nil {
 		return openlinker.RuntimeResult{}, openlinker.ErrRuntimeInteractionUnsupported
 	}
@@ -74,6 +77,7 @@ func (provider delegationProvider) Run(ctx context.Context, run RunContext) (ope
 		return unavailable(openlinker.ErrRuntimeDelegationUnsupported)
 	}
 	broker, err := agentdelegation.StartBound(ctx, provider.config.DelegationBrokerRoot, run.RunID, provider.config.DelegationTargets, tools, agentdelegation.Callbacks{
+		Batches:      run.Batches,
 		Interactions: run.Interactions,
 		CallAgent:    run.CallAgent, ReadRun: run.ReadDelegatedRun,
 		BoundToolUsed: func(tool agentdelegation.BoundTool) error {
@@ -116,12 +120,13 @@ func (provider delegationProvider) Run(ctx context.Context, run RunContext) (ope
 }
 
 func providerConfigForDelegationRun(config ProviderConfig, run RunContext) ProviderConfig {
+	config.DelegationBatch = config.DelegationBatch && run.Batches.Enabled() && run.DelegationSocket != ""
 	if run.DelegationSocket == "" {
 		return config
 	}
 	config.boundMCPTools, config.boundMCPDigest = run.BoundMCPTools, run.BoundMCPDigest
 	config.interactions = run.Interactions
-	if run.Interactions.AllowsWaiting() {
+	if run.Interactions.AllowsWaiting() || config.DelegationBatch {
 		config.SessionReuse = false
 	}
 	config.DelegationSocket = run.DelegationSocket
@@ -151,7 +156,7 @@ func codexDelegationMCPArguments(config ProviderConfig) []string {
 	}
 	command, _ := json.Marshal(config.DelegationProxyBin)
 	arguments, _ := json.Marshal(agenthost.DelegationProxyArguments("codex"))
-	names, _ := json.Marshal(config.interactions.ToolNames(config.DelegationTargets, config.boundMCPTools))
+	names, _ := json.Marshal(config.interactions.ProviderToolNames(config.DelegationTargets, config.boundMCPTools, config.DelegationBatch))
 	return []string{
 		"-c", "mcp_servers.openlinker_delegation.command=" + string(command),
 		"-c", "mcp_servers.openlinker_delegation.args=" + string(arguments),

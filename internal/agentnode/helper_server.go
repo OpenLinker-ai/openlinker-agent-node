@@ -17,8 +17,9 @@ import (
 const maxHelperBodyBytes = 1024 * 1024
 
 type LocalHelperServer struct {
-	Host string
-	Port int
+	strictArtifacts bool
+	Host            string
+	Port            int
 
 	server   *http.Server
 	listener net.Listener
@@ -138,7 +139,7 @@ func (s *LocalHelperServer) handleEvent(w http.ResponseWriter, r *http.Request) 
 		EventType string `json:"event_type"`
 		Payload   any    `json:"payload"`
 	}
-	if err := decodeHelperJSON(r, &body); err != nil {
+	if err := decodeHelperBody(r, &body, s.strictArtifacts); err != nil {
 		writeJSON(w, http.StatusBadRequest, JSONMap{"error": JSONMap{"code": "INVALID_JSON", "message": err.Error()}})
 		return
 	}
@@ -149,6 +150,9 @@ func (s *LocalHelperServer) handleEvent(w http.ResponseWriter, r *http.Request) 
 	if body.EventType == "" {
 		writeJSON(w, http.StatusBadRequest, JSONMap{"error": JSONMap{"code": "INVALID_EVENT", "message": "event_type is required"}})
 		return
+	}
+	if s.strictArtifacts && body.EventType == "run.artifact.delta" {
+		restrictArtifact(body.Payload, true)
 	}
 	if session.runCtx.emitChecked != nil {
 		if err := session.runCtx.emitChecked(body.EventType, body.Payload); err != nil {
@@ -228,6 +232,10 @@ func (s *LocalHelperServer) authenticate(r *http.Request) *helperSessionState {
 }
 
 func decodeHelperJSON(r *http.Request, value any) error {
+	return decodeHelperBody(r, value, false)
+}
+
+func decodeHelperBody(r *http.Request, value any, strictEvent bool) error {
 	defer r.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxHelperBodyBytes+1))
 	if err != nil {
@@ -235,6 +243,9 @@ func decodeHelperJSON(r *http.Request, value any) error {
 	}
 	if len(raw) > maxHelperBodyBytes {
 		return fmt.Errorf("request body exceeds %d bytes", maxHelperBodyBytes)
+	}
+	if strictEvent && !strictHelperEvent(raw) {
+		return errArtifactReport
 	}
 	return decodeStrictJSON(raw, value)
 }

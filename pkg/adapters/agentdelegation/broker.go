@@ -7,11 +7,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/wirejson"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -38,6 +38,7 @@ var ToolNames = []string{"delegate_agent", "get_delegated_run", "wait_delegated_
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type Callbacks struct {
+	Batches       Batches
 	Interactions  Interactions
 	BoundToolUsed func(BoundTool) error
 	CallAgent     func(context.Context, string, any, openlinker.RuntimeCallOptions) (any, error)
@@ -62,14 +63,28 @@ type Broker struct {
 	connections map[net.Conn]struct{}
 	wg          sync.WaitGroup
 	once        sync.Once
-	// Serializing tools bounds active child creation and makes request-key
-	// conflicts deterministic even if a host opens multiple MCP connections.
-	calls     sync.Mutex
-	requests  map[string]delegationRequest
-	questions map[string]questionReceipt
+	batch       *batchRegistration
+	calls       sync.Mutex
+	requests    map[string]delegationRequest
+	questions   map[string]questionReceipt
+}
+
+type callFlight struct {
+	done chan struct{}
+	err  error
+}
+
+func (f *callFlight) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.done:
+		return f.err
+	}
 }
 
 type delegationRequest struct {
+	Pending  *callFlight
 	Denied   bool
 	Digest   [32]byte
 	RunID    string
@@ -103,6 +118,9 @@ func StartBound(parent context.Context, root, runID string, targets []string, bo
 	}
 	if err := callbacks.Interactions.Validate(true); err != nil {
 		return nil, err
+	}
+	if callbacks.Batches.Configured() && (!callbacks.Batches.Enabled() || len(targets) < 2) {
+		return nil, safeToolError("batch delegation requires two targets and active Attempt callbacks")
 	}
 	hasChildren := len(targets) != 0 || len(bound) != 0
 	if (!hasChildren && !callbacks.Interactions.OffersQuestion()) || hasChildren && (callbacks.CallAgent == nil || callbacks.ReadRun == nil) || !uuidPattern.MatchString(runID) {
@@ -203,28 +221,42 @@ func (b *Broker) serve(connection net.Conn) {
 	scanner := bufio.NewScanner(connection)
 	scanner.Buffer(make([]byte, 4096), maxMessageBytes)
 	encoder := json.NewEncoder(connection)
+	workers := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var writing sync.Mutex
+	defer wg.Wait()
 	for scanner.Scan() {
 		var request rpcRequest
-		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+		if !wirejson.Valid(scanner.Bytes()) || json.Unmarshal(scanner.Bytes(), &request) != nil {
 			return
 		}
 		if len(request.ID) == 0 {
 			continue
 		}
-		response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
-		result, err := b.dispatch(request)
-		if err != nil {
-			code := -32602
-			if errors.Is(err, errUnknownMethod) {
-				code = -32601
-			}
-			response["error"] = map[string]any{"code": code, "message": err.Error()}
-		} else {
-			response["result"] = result
-		}
-		if err := encoder.Encode(response); err != nil {
+		select {
+		case workers <- struct{}{}:
+		case <-b.ctx.Done():
 			return
 		}
+		wg.Go(func() {
+			defer func() { <-workers }()
+			response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+			result, err := b.dispatch(request)
+			if err != nil {
+				code := -32602
+				if errors.Is(err, errUnknownMethod) {
+					code = -32601
+				}
+				response["error"] = map[string]any{"code": code, "message": err.Error()}
+			} else {
+				response["result"] = result
+			}
+			writing.Lock()
+			defer writing.Unlock()
+			if b.ctx.Err() != nil || encoder.Encode(response) != nil {
+				connection.Close()
+			}
+		})
 	}
 }
 
@@ -284,10 +316,7 @@ func (b *Broker) dispatch(request rpcRequest) (any, error) {
 func decodeArguments(raw []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return safeToolError("invalid delegation arguments")
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+	if !wirejson.Valid(raw) || decoder.Decode(target) != nil {
 		return safeToolError("invalid delegation arguments")
 	}
 	return nil
@@ -298,19 +327,14 @@ func (b *Broker) call(name string, raw []byte) (any, error) { return b.callWithB
 func (b *Broker) callWithBinding(name string, raw []byte, bound *BoundTool) (any, error) {
 	callCtx, stopCall := context.WithTimeout(b.ctx, 30*time.Second)
 	defer stopCall()
-	b.calls.Lock()
-	defer b.calls.Unlock()
 	if err := callCtx.Err(); err != nil {
 		return nil, err
 	}
 	switch name {
+	case "delegate_batch", "get_delegated_batch", "wait_delegated_batch":
+		return b.callBatch(callCtx, name, raw)
 	case "delegate_agent":
-		var request struct {
-			Target string         `json:"target_agent_id"`
-			Input  map[string]any `json:"input"`
-			Reason string         `json:"reason,omitempty"`
-			Key    string         `json:"request_key"`
-		}
+		var request singleRequest
 		if err := decodeArguments(raw, &request); err != nil {
 			return nil, err
 		}
@@ -331,70 +355,7 @@ func (b *Broker) callWithBinding(name string, raw []byte, bound *BoundTool) (any
 			canonical = append(canonical, bound.BindingID...)
 		}
 		digest := sha256.Sum256(canonical)
-		previous, exists := b.requests[request.Key]
-		if exists && previous.Digest != digest {
-			return nil, safeToolError("request_key conflicts with a previous request")
-		}
-		if exists && previous.Denied {
-			return nil, safeToolError("tool call not approved")
-		}
-		if exists && previous.RunID != "" {
-			return previous.Summary, nil
-		}
-		if !exists {
-			if len(b.requests) >= 64 {
-				return nil, safeToolError("delegation request limit reached")
-			}
-			// An unknown creation outcome must be retried with the original key;
-			// otherwise a transport failure could accidentally start another child.
-			for key, pending := range b.requests {
-				if pending.Terminal {
-					continue
-				}
-				if pending.RunID == "" {
-					return nil, safeToolError("retry the unresolved delegation request first")
-				}
-				state, err := b.callbacks.ReadRun(callCtx, pending.RunID)
-				if err != nil {
-					return nil, err
-				}
-				if !terminalRun(state) {
-					return nil, safeToolError("wait for the active delegated Run first")
-				}
-				pending.Terminal = true
-				b.requests[key] = pending
-			}
-			b.requests[request.Key] = delegationRequest{Digest: digest}
-		}
-		keyDigest := sha256.Sum256([]byte(b.runID + "\x00" + request.Key))
-		options := openlinker.RuntimeCallOptions{Reason: request.Reason, IdempotencyKey: "native-delegation-" + hex.EncodeToString(keyDigest[:])}
-		if bound != nil {
-			if !exists && !b.callbacks.Interactions.approve(callCtx, *bound, request.Input, options.IdempotencyKey) {
-				b.requests[request.Key] = delegationRequest{Digest: digest, Denied: true, Terminal: true}
-				return nil, safeToolError("tool call not approved")
-			}
-			options.Metadata = map[string]any{CallMetadataKey: map[string]any{"binding_id": bound.BindingID, "digest": bound.Digest}}
-		}
-		result, err := b.callbacks.CallAgent(callCtx, request.Target, request.Input, options)
-		if err != nil {
-			if reason := definiteRejection(err); reason != "" && !exists {
-				// A prior ambiguous attempt may already have created a child. A
-				// rejection of its retry cannot prove that earlier attempt failed.
-				delete(b.requests, request.Key)
-				return nil, safeToolError(reason)
-			}
-			return nil, err
-		}
-		encoded, err := json.Marshal(result)
-		if err != nil {
-			return nil, err
-		}
-		var summary openlinker.RuntimeRunSummary
-		if json.Unmarshal(encoded, &summary) != nil || !uuidPattern.MatchString(summary.RunID) {
-			return nil, safeToolError("invalid delegated Run response")
-		}
-		b.requests[request.Key] = delegationRequest{Digest: digest, RunID: summary.RunID, Summary: summary}
-		return summary, nil
+		return b.createSingle(callCtx, request, digest, bound)
 	case "get_delegated_run", "wait_delegated_run":
 		var request struct {
 			RunID  string `json:"child_run_id"`
@@ -410,26 +371,15 @@ func (b *Broker) callWithBinding(name string, raw []byte, bound *BoundTool) (any
 		if name == "wait_delegated_run" && duration == 0 {
 			duration = 30 * time.Second
 		}
-		deadline := time.Now().Add(duration)
-		readCtx := callCtx
-		if duration > 0 {
-			var stopRead context.CancelFunc
-			readCtx, stopRead = context.WithTimeout(callCtx, duration)
-			defer stopRead()
+		if deadline, ok := callCtx.Deadline(); ok {
+			duration = min(duration, max(0, time.Until(deadline)-time.Second))
 		}
-		var last *openlinker.RuntimeDelegatedRun
+		deadline := time.Now().Add(duration)
 		for {
-			result, err := b.callbacks.ReadRun(readCtx, request.RunID)
+			result, err := b.readSingle(callCtx, request.RunID)
 			if err != nil {
-				if last != nil && errors.Is(err, context.DeadlineExceeded) && b.ctx.Err() == nil {
-					return last, nil
-				}
 				return nil, err
 			}
-			if result == nil {
-				return nil, safeToolError("missing delegated Run result")
-			}
-			last = result
 			if terminalRun(result) {
 				b.markTerminal(request.RunID)
 			}
@@ -472,7 +422,7 @@ func (b *Broker) tools() []any {
 	if len(b.targets) == 0 {
 		return tools
 	}
-	return append(tools,
+	tools = append(tools,
 		map[string]any{"name": "delegate_agent", "description": "Delegate an explicit task/context to an allowed Agent. Reuse request_key for retries. One child may run at a time. This returns a Run ID; use wait_delegated_run to obtain its result before finishing.", "inputSchema": object(map[string]any{
 			"target_agent_id": map[string]any{"type": "string", "enum": b.targets},
 			"input":           map[string]any{"type": "object"}, "reason": map[string]any{"type": "string", "maxLength": 500},
@@ -481,6 +431,10 @@ func (b *Broker) tools() []any {
 		map[string]any{"name": "get_delegated_run", "description": "Read status, output and error of a direct child Run of this active parent.", "inputSchema": object(readProperties(), "child_run_id")},
 		map[string]any{"name": "wait_delegated_run", "description": "Wait up to 30 seconds for a direct child result. A running response requires another wait. The wait stops with the parent Attempt.", "inputSchema": object(waitProperties, "child_run_id")},
 	)
+	if b.callbacks.Batches.Enabled() {
+		tools = append(tools, b.batchTools(object)...)
+	}
+	return tools
 }
 
 // ToolsDiscovered reports observed MCP discovery, not model/provider health.
@@ -493,32 +447,18 @@ func (b *Broker) EnsureComplete() error {
 		return ErrBoundToolsUnavailable
 	}
 	b.calls.Lock()
-	defer b.calls.Unlock()
+	requests := maps.Clone(b.requests)
+	b.calls.Unlock()
 	ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
 	defer cancel()
-	for key, request := range b.requests {
-		if request.Terminal {
-			continue
-		}
-		if request.RunID == "" {
-			return safeToolError("delegation creation is unresolved; retry its request_key before finishing")
-		}
-		run, err := b.callbacks.ReadRun(ctx, request.RunID)
-		if err != nil {
-			return err
-		}
-		if !terminalRun(run) {
-			return safeToolError("delegated Run is unfinished: " + request.RunID)
-		}
-		request.Terminal = true
-		b.requests[key] = request
-	}
-	return nil
+	return b.requireTerminal(ctx, requests)
 }
 
 // Terminal Runtime states are immutable. Cache only that fact, not live status
 // or output, so later creations never reread the whole history over the network.
 func (b *Broker) markTerminal(runID string) {
+	b.calls.Lock()
+	defer b.calls.Unlock()
 	for key, request := range b.requests {
 		if request.RunID == runID {
 			request.Terminal = true

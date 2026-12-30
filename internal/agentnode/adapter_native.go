@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agenthost"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/hostpolicy"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,8 @@ import (
 // owns hosting and SDK lifecycle, and never reimplements a provider protocol.
 type NativeAdapter struct {
 	invitedCallerPolicy
+	policy              hostpolicy.Options
+	protected           atomic.Pointer[hostpolicy.Support]
 	interactionFeatures atomic.Pointer[[]string]
 	Config              agentexec.ProviderConfig
 	once                sync.Once
@@ -35,6 +38,7 @@ func (adapter *NativeAdapter) configuration() (agentexec.ProviderConfig, error) 
 			return
 		}
 		adapter.preparedConfig, adapter.configErr = prepareNativeCredentials(adapter.Config)
+		adapter.preparedConfig.DelegationBatch = adapter.policy.Batch
 	})
 	return adapter.preparedConfig, adapter.configErr
 }
@@ -86,11 +90,20 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if err = agentdelegation.CheckBrokerRoot(config.DelegationBrokerRoot); err != nil {
 		return fmt.Errorf("MCP delivery preflight: private broker unavailable: %w", err)
 	}
-	_, err = adapter.backend()
-	if err == nil {
-		adapter.interactionFeatures.Store(&features)
+	if _, err = adapter.backend(); err != nil {
+		return err
 	}
-	return err
+	profile := config.ExecutionProfile
+	if config.SessionIsolation.Enabled() {
+		profile = "native"
+	}
+	protected, err := adapter.policy.Prepare(ctx, "node_readonly_v1", config.Provider, version, profile, config.DelegationTargets)
+	if err != nil {
+		return err
+	}
+	adapter.protected.Store(protected)
+	adapter.interactionFeatures.Store(&features)
+	return nil
 }
 
 func (adapter *NativeAdapter) RuntimeFeatures() []string {
@@ -99,6 +112,9 @@ func (adapter *NativeAdapter) RuntimeFeatures() []string {
 	features = append(features, agentdelegation.Feature, openlinker.RuntimeDelegatedRunReadFeature)
 	if supported := adapter.interactionFeatures.Load(); supported != nil {
 		features = append(features, (*supported)...)
+	}
+	if support := adapter.protected.Load(); support != nil {
+		features = append(features, support.Features...)
 	}
 	return append(features, adapter.invitedCallerPolicy.RuntimeFeatures()...)
 }
@@ -109,6 +125,7 @@ func (adapter *NativeAdapter) Run(ctx context.Context, input any, run RunContext
 		return nil, err
 	}
 	native := agentexec.RunContext{
+		Batches:         run.Batches,
 		Interactions:    run.Interactions,
 		MCPSnapshot:     run.MCPSnapshot,
 		PackageSnapshot: run.PackageSnapshot,

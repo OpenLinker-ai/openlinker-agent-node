@@ -214,6 +214,56 @@ SDK 加密 spool 的上限是 512 MiB 和 10,000 条记录。使用量达到 80%
 原生会话隔离使用独立的执行配置。将交互与受邀原生调用分别登记，使用各自的数据目录。
 保留受邀调用者所需的隔离。变更特性时按上面的登记流程处理。
 
+## 受保护会话与有限并行委派
+
+下列开关默认关闭，需要兼容的 Core 与 Go SDK。使用单独登记的标准 Codex 0.180.0 或
+Claude Code 2.1.358 实例，设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`。
+保留现有原生隔离和受邀调用者实例。变更能力请按[受控升级](docs/controlled-upgrade.md)
+重新登记，保留原数据目录和待交结果，不共用 Worker 数据目录。
+
+| 环境变量 | 设为 `true` 后的能力 |
+| --- | --- |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | 通过专用模型端点接受 Core 绑定的封闭会话。 |
+| `OPENLINKER_AGENT_PROPOSAL_FILES` | 按顺序接收只读材料，须同时开启受保护会话。 |
+| `OPENLINKER_AGENT_DELEGATION_READONLY` | 接受批次中的只读子运行，专用通道仅传已核准的消息。 |
+| `OPENLINKER_AGENT_DELEGATION_BATCH` | 为已获批准的原生父运行提供三个批次工具。`OPENLINKER_AGENT_NODE_DELEGATION_TARGETS` 需给出 2 至 32 个互异 UUID 的 JSON 数组。 |
+
+仅已协商且已获权的父尝试可用 `delegate_batch`、`get_delegated_batch` 和
+`wait_delegated_batch`。Core 校验目标、顺序、精确内容、并行上下限、截止和费用。
+每组有 2 至 4 个互异目标，固定 `join=all`。结果未明时只用原键重试原请求。
+组、每槽和旧单次委派共同使用 64 个请求键。未完成时用 `next_seq` 继续查询或等待，
+每次最多 30 秒并受尝试剩余时限约束。汇合待核时 SDK 保留同一父结果。只开子能力的
+实例不能当父实例，双开时额外声明 `delegation_parent.v1`。
+
+会话和只读子运行需要专用端点。
+
+| 变量 | 配置 |
+| --- | --- |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | 由运营者控制、以 `/v1` 结尾的 HTTPS 地址，不含账号、查询或片段。无密钥的本机合成验收可用 `http://127.0.0.1:端口/v1`。 |
+| `OPENLINKER_AGENT_READONLY_MODEL` | 精确模型标识，启动时通过 `GET /v1/models/{id}` 核验。 |
+| `OPENLINKER_AGENT_READONLY_ROOT` | 运行用户拥有的独立绝对路径，权限 0700，父目录已存在。放在普通提供方工作区外，重启时保留。 |
+| `OPENLINKER_AGENT_READONLY_KEY_FILE` | 可选的 HTTPS 专用凭据文件，只允当前用户访问，凭据应仅可调用该模型。 |
+
+专用通道以 `store:false` 向 `POST /v1/chat/completions` 发起单次非流式推理，
+端点应关闭服务端动作、检索和记忆，登记前核对第三方留存策略。宿主不发送原生会话、
+工具、路径、浏览器状态、平台凭据或旧响应引用。仅接受一条完整助手文本，最多
+4000 字符。历史仅取 Core 核准的同根纯文本对话，启动摘要绑定独立实例、主体、模型和策略。
+
+材料先传正文，随后按序传 1 至 3 件 UTF-8 文本或静态 PNG，文件合计最多 10 MiB。
+宿主把连续分段和凭据同步落盘后才确认，整件核验并通过最终授权才调用模型。
+临时文件先解除目录链接再写入。私有 `receipts` 目录仅留核对所需的范围、摘要和时间。
+请求发出后中断且未核实终止时，应保留凭据，通过 Core 核对后再处理占用。
+
+## 明确声明文本成品来源
+
+HTTP、OpenClaw 或 command 后端确能保证固定交付形式时，可将
+`OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE` 设为 `final_only`、`stream_only` 或
+`both` 之一。每个拟共享项须明确给出稳定 `artifact_id`、`artifact_type:"text"` 和
+`visibility:"shared"`。完整 JSON 报告中 `output.artifacts` 与顶层 `events` 配套返回，
+也可经 helper 顺序上送 `run.artifact.delta`。双路编号相同，最后一段标
+`last_chunk:true`，保留空串重置。Core 核对真实尝试、事件顺序、终态和现权后才共享。
+普通摘要不生成共享件。未配置时保留旧桥接行为。
+
 ## Backend envelope
 
 HTTP 和 command backend 会收到 run envelope。启用本地 helper 时，URL 和本次 run

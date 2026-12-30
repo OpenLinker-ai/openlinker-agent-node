@@ -23,6 +23,7 @@ type ProviderConfig struct {
 	HostAuthConcurrency  string
 	sandbox              *sessionsandbox.Session
 	toolPolicy           *nativeToolPolicy
+	DelegationBatch      bool
 	DelegationTargets    []string
 	DelegationProxyBin   string
 	DelegationBrokerRoot string
@@ -92,6 +93,7 @@ type ConversationMessage struct {
 }
 
 type RunContext struct {
+	Batches                    agentdelegation.Batches
 	Interactions               agentdelegation.Interactions
 	MCPSnapshot                any
 	BoundMCPTools              []agentdelegation.BoundTool

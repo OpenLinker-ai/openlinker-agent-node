@@ -31,6 +31,13 @@ func NewFromLookup(get EnvLookup) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	adapter, err = configureArtifactSource(get, adapter, helper)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureProtectedAdapter(get, adapter); err != nil {
+		return nil, err
+	}
 	publicA2A, err := publicA2AFromEnv(get)
 	if err != nil {
 		return nil, err

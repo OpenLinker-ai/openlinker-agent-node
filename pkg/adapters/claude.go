@@ -267,7 +267,7 @@ func claudeArguments(config ProviderConfig, permission, sessionID string) []stri
 		}
 	}
 	if config.DelegationSocket != "" {
-		for _, tool := range config.interactions.ToolNames(config.DelegationTargets, config.boundMCPTools) {
+		for _, tool := range config.interactions.ProviderToolNames(config.DelegationTargets, config.boundMCPTools, config.DelegationBatch) {
 			allowed = appendUniqueString(allowed, "mcp__openlinker_delegation__"+tool)
 		}
 	}

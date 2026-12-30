@@ -14,6 +14,7 @@ import (
 
 type CommandAdapter struct {
 	invitedCallerPolicy
+	artifacts    artifactSource
 	Command      string
 	Args         []string
 	CWD          string
@@ -64,6 +65,9 @@ func (a CommandAdapter) Run(ctx context.Context, input any, runCtx RunContext) (
 	}
 	if outputErr := adapterOutputLimitError("command", stdout, stderr); outputErr != nil {
 		return nil, outputErr
+	}
+	if a.artifacts != "" && strings.HasPrefix(strings.TrimSpace(stdout.String()), "{") {
+		return decodeArtifactReport([]byte(stdout.String()))
 	}
 	return parseCommandOutput(stdout.String(), stderr.String())
 }

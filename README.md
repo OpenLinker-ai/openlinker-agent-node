@@ -296,6 +296,74 @@ and data directories for interactions and for isolated invited callers. Keep
 the isolation required by invited callers enabled. A feature change requires
 the enrollment procedure described above.
 
+## Protected sessions and delegation batches
+
+All switches here default to off. They require a matching Core and Go SDK.
+Choose a separate, standard Codex 0.180.0 or Claude Code 2.1.358 enrollment
+with `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`. Keep existing native
+isolation and invited-caller enrollments intact. Feature changes require the
+[controlled enrollment procedure](docs/controlled-upgrade.md). Never share a
+Worker data directory or remove the spool when changing features.
+
+| Environment variable | Effect when set to `true` |
+| --- | --- |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | Accept a Core-bound, sealed conversation through the dedicated inference endpoint. |
+| `OPENLINKER_AGENT_PROPOSAL_FILES` | Accept ordered read-only materials. Also requires fresh sessions. |
+| `OPENLINKER_AGENT_DELEGATION_READONLY` | Accept only the approved child message on the dedicated inference path for batch children. |
+| `OPENLINKER_AGENT_DELEGATION_BATCH` | Offer three batch tools to an authorized native parent. Requires two to 32 distinct UUIDs in `OPENLINKER_AGENT_NODE_DELEGATION_TARGETS`. |
+
+The parent sees `delegate_batch`, `get_delegated_batch` and
+`wait_delegated_batch` only for a negotiated, authorized attempt. Core
+verifies the approved order, message bytes, limits, deadlines and costs.
+One group has two to four different targets and `join=all`. Reuse the exact
+request and key after an uncertain reply. The group and slots share the
+64-key budget with existing single calls. Read or wait again with `next_seq`
+while work remains. A wait is bounded by 30 seconds and the remaining
+attempt budget. A pending join keeps the original parent result in the SDK
+spool. A child-only instance cannot serve a parent. A dual-role instance
+also advertises `delegation_parent.v1`.
+
+For sessions and read-only children, configure all of the following.
+
+| Setting | Required value |
+| --- | --- |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | An operator-controlled HTTPS origin ending in `/v1`, without embedded credentials, queries or fragments. A loopback fixture may use `http://127.0.0.1:PORT/v1` without a key. |
+| `OPENLINKER_AGENT_READONLY_MODEL` | Exact model ID, checked at startup with `GET /v1/models/{id}`. |
+| `OPENLINKER_AGENT_READONLY_ROOT` | Dedicated absolute directory, mode 0700, owned by the Runtime user. Its parent must exist. Keep it outside provider workspaces and preserve it across restarts. |
+| `OPENLINKER_AGENT_READONLY_KEY_FILE` | Optional owner-only regular secret file for HTTPS. Use a credential restricted to this model endpoint. |
+
+The dedicated channel sends a single non-streaming `POST /v1/chat/completions`
+with `store:false`. Use an endpoint configured for stateless inference with no
+server-side actions, retrieval or memory. Review its retention policy before
+enrollment. The client sends no native sessions, tools, file paths, browser state,
+platform credentials or previous response handles. It accepts a single completed
+assistant text answer of up to 4,000 characters. Only Core-supplied text pairs
+from this root can precede the new message. Each root uses a stable startup
+proof bound to the local instance, model, principal and policy.
+
+Materials contain the body followed by one to three verified UTF-8 or static
+PNG files, up to 10 MiB combined for the files. The host acknowledges each
+contiguous segment only after syncing the bytes and receipt. It checks the
+complete contents and waits for final authorization before sending anything
+to inference. Temporary input files are unlinked before use. The private
+`receipts` directory stores offsets, hashes and times for reconciliation.
+An interrupted request after transmission can leave execution unconfirmed.
+Keep the receipt and check Core before freeing capacity or retrying.
+
+## Explicit text artifact sources
+
+An HTTP, OpenClaw or command backend may set
+`OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE` to exactly one of `final_only`,
+`stream_only` or `both` when it guarantees that delivery format. Use a stable
+`artifact_id`, `artifact_type:"text"` and explicit `visibility:"shared"`
+on each intended item. Place `output.artifacts` and `events` in one complete
+JSON report, or submit ordered `run.artifact.delta` events through the helper.
+Keep the same ID across both channels, set `last_chunk:true` on the final
+delta and preserve empty resets. Core checks the actual attempt, ordered
+events, final result and current visibility before sharing. Plain summaries
+never create a shared artifact. Leaving this option unset preserves the
+legacy bridge response.
+
 ## Backend envelope
 
 HTTP and command backends receive a run envelope. When the local helper is
