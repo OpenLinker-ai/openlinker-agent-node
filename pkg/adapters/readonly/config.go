@@ -116,8 +116,13 @@ func Open(ctx context.Context, cfg Config, channel string) (*Client, error) {
 	raw, err := c.exchange(probe, http.MethodGet, "/models/"+cfg.Model, nil, 64<<10)
 	fields, ok := wirejson.Fields(raw)
 	var model string
-	if err != nil || !ok || json.Unmarshal(fields["id"], &model) != nil || model != cfg.Model || fields["error"] != nil {
+	if err != nil || !ok || json.Unmarshal(fields["id"], &model) != nil || model != cfg.Model {
 		return nil, errConfig
+	}
+	for name, value := range fields {
+		if strings.EqualFold(name, "error") && string(value) != "null" {
+			return nil, errConfig
+		}
 	}
 	return c, nil
 }

@@ -42,8 +42,36 @@ type completion struct {
 	Stream   bool      `json:"stream"`
 }
 
+const (
+	sessionTextLimit  = 4000
+	childSummaryLimit = 16000
+)
+
+type nullOnly struct{}
+
+func (*nullOnly) UnmarshalJSON(raw []byte) error {
+	if string(raw) != "null" {
+		return errModel
+	}
+	return nil
+}
+
+type emptyToolCalls struct{}
+
+func (*emptyToolCalls) UnmarshalJSON(raw []byte) error {
+	var calls []json.RawMessage
+	if json.Unmarshal(raw, &calls) != nil || len(calls) != 0 {
+		return errModel
+	}
+	return nil
+}
+
 func validText(text string) bool {
-	return strings.TrimSpace(text) != "" && !strings.ContainsRune(text, 0) && utf8.ValidString(text) && utf8.RuneCountInString(text) <= 4000
+	return validTextLimit(text, sessionTextLimit)
+}
+
+func validTextLimit(text string, limit int) bool {
+	return strings.TrimSpace(text) != "" && !strings.ContainsRune(text, 0) && utf8.ValidString(text) && utf8.RuneCountInString(text) <= limit
 }
 
 func (r Request) validate(c Config) (string, bool) {
@@ -100,6 +128,11 @@ func (c *Client) Execute(ctx context.Context, r Request) (string, error) {
 	}
 	defer root.Close()
 	payload := completion{Model: c.config.Model}
+	outputLimit := sessionTextLimit
+	if r.Child {
+		outputLimit = childSummaryLimit
+		payload.Messages = append(payload.Messages, message{Role: "system", Content: "Return only plain text with at most " + strconv.Itoa(outputLimit) + " Unicode characters."})
+	}
 	pieces := []part{{Type: "text", Text: text}}
 	if s := r.Session; s != nil {
 		proof := c.fingerprint(c.channel, c.config.BaseURL, c.config.Model, digest([]byte(c.key)), r.Attempt.AgentID, r.Attempt.NodeID, r.Principal,
@@ -127,22 +160,22 @@ func (c *Client) Execute(ctx context.Context, r Request) (string, error) {
 		return "", err
 	}
 	var response struct {
-		Error   json.RawMessage `json:"error"`
+		Error   nullOnly `json:"error"`
 		Choices []struct {
 			Finish  string `json:"finish_reason"`
 			Message struct {
-				Role     string          `json:"role"`
-				Content  string          `json:"content"`
-				Calls    json.RawMessage `json:"tool_calls"`
-				Function json.RawMessage `json:"function_call"`
+				Role     string         `json:"role"`
+				Content  string         `json:"content"`
+				Calls    emptyToolCalls `json:"tool_calls"`
+				Function nullOnly       `json:"function_call"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal(raw, &response) != nil || response.Error != nil || len(response.Choices) != 1 || response.Choices[0].Finish != "stop" {
+	if json.Unmarshal(raw, &response) != nil || len(response.Choices) != 1 || response.Choices[0].Finish != "stop" {
 		return "", errModel
 	}
 	m := response.Choices[0].Message
-	if m.Role != "assistant" || m.Calls != nil || m.Function != nil || !validText(m.Content) || ctx.Err() != nil {
+	if m.Role != "assistant" || !validTextLimit(m.Content, outputLimit) || ctx.Err() != nil {
 		return "", errModel
 	}
 	return m.Content, nil

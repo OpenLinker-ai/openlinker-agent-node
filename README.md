@@ -336,10 +336,13 @@ The dedicated channel sends a single non-streaming `POST /v1/chat/completions`
 with `store:false`. Use an endpoint configured for stateless inference with no
 server-side actions, retrieval or memory. Review its retention policy before
 enrollment. The client sends no native sessions, tools, file paths, browser state,
-platform credentials or previous response handles. It accepts a single completed
-assistant text answer of up to 4,000 characters. Only Core-supplied text pairs
-from this root can precede the new message. Each root uses a stable startup
-proof bound to the local instance, model, principal and policy.
+platform credentials or previous response handles. It accepts one completed
+assistant text answer. A session reply and each user message are limited to
+4,000 Unicode characters. Session history contains only Core-approved text
+pairs from this root. Each root uses a stable startup proof bound to the local
+instance, model, principal and policy. A read-only batch child may return up
+to 16,000 Unicode characters. A fixed system message states this limit before
+the unchanged user message. Batch children receive no conversation history.
 
 Materials contain the body followed by one to three verified UTF-8 or static
 PNG files, up to 10 MiB combined for the files. The host acknowledges each
