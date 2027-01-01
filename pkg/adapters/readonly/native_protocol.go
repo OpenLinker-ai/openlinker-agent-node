@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentprompt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/wirejson"
@@ -32,15 +33,58 @@ func oneObject(value any) nativeObject {
 	return obj
 }
 
+func finalObject(value any, reasoning string) nativeObject {
+	items, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	var final nativeObject
+	for _, item := range items {
+		obj, ok := item.(nativeObject)
+		if !ok {
+			return nil
+		}
+		if kind, _ := obj["type"].(string); kind != "" && strings.Contains(" "+reasoning+" ", " "+kind+" ") {
+			continue
+		}
+		if final != nil {
+			return nil
+		}
+		final = obj
+	}
+	return final
+}
+
+func servedModel(value any, requested string) bool {
+	served, ok := value.(string)
+	if !ok || requested == "" {
+		return false
+	}
+	if served == requested {
+		return true
+	}
+	release, ok := strings.CutPrefix(served, requested+"-")
+	if !ok {
+		return false
+	}
+	for _, layout := range []string{"20060102", time.DateOnly} {
+		if _, err := time.Parse(layout, release); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func nativeAnswer(provider, model string, raw []byte, limit int) (string, error) {
 	var body nativeObject
-	if !wirejson.Valid(raw) || json.Unmarshal(raw, &body) != nil || body["model"] != model || body["error"] != nil || body["incomplete_details"] != nil {
+	if !wirejson.Valid(raw) || json.Unmarshal(raw, &body) != nil || !servedModel(body["model"], model) ||
+		body["error"] != nil || body["incomplete_details"] != nil || body["function_call"] != nil || body["tool_calls"] != nil {
 		return "", errModel
 	}
 	var text nativeObject
 	switch provider {
 	case "codex":
-		if body["object"] != "response" || body["status"] != "completed" || body["function_call"] != nil || body["tool_calls"] != nil ||
+		if body["object"] != "response" || body["status"] != "completed" ||
 			body["background"] != nil && body["background"] != false || body["store"] != nil && body["store"] != false ||
 			body["previous_response_id"] != nil || body["conversation"] != nil || body["tool_choice"] != nil && body["tool_choice"] != "auto" && body["tool_choice"] != "none" {
 			return "", errModel
@@ -48,7 +92,7 @@ func nativeAnswer(provider, model string, raw []byte, limit int) (string, error)
 		if items, ok := body["tools"].([]any); body["tools"] != nil && (!ok || len(items) != 0) {
 			return "", errModel
 		}
-		msg := oneObject(body["output"])
+		msg := finalObject(body["output"], "reasoning")
 		if !nativeKeys(msg, "type id status role content phase") || msg["type"] != "message" || msg["status"] != "completed" || msg["role"] != "assistant" || msg["phase"] != nil && msg["phase"] != "final_answer" {
 			return "", errModel
 		}
@@ -62,10 +106,10 @@ func nativeAnswer(provider, model string, raw []byte, limit int) (string, error)
 			}
 		}
 	case "claude":
-		if !nativeKeys(body, "id type role model content stop_reason stop_sequence usage error stop_details container") || body["role"] != "assistant" || body["type"] != "message" || body["stop_reason"] != "end_turn" || body["container"] != nil {
+		if body["role"] != "assistant" || body["type"] != "message" || body["stop_reason"] != "end_turn" || body["container"] != nil {
 			return "", errModel
 		}
-		text = oneObject(body["content"])
+		text = finalObject(body["content"], "thinking redacted_thinking")
 		if !nativeKeys(text, "type text citations") || text["type"] != "text" || text["citations"] != nil {
 			return "", errModel
 		}

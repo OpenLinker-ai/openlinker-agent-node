@@ -47,10 +47,22 @@ type nativeExchange struct {
 	answer                        string
 }
 
+func refuseNative(w http.ResponseWriter, status int) {
+	w.Header().Set("X-Should-Retry", "false")
+	w.WriteHeader(status)
+}
+
 func (e *nativeExchange) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.hits++
+	if e.hits != 1 {
+		if e.err == nil {
+			e.err = errRequest
+		}
+		refuseNative(w, http.StatusForbidden)
+		return
+	}
 	e.err = errRequest
 	n := e.client.config.Native
 	allowed := r.Host == e.addr && r.Method == http.MethodPost && r.URL.RawPath == "" && r.Header.Get("Content-Encoding") == "" && r.ContentLength <= 1<<20
@@ -59,13 +71,13 @@ func (e *nativeExchange) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		allowed = allowed && r.URL.Path == "/v1/messages" && (r.URL.RawQuery == "" || r.URL.RawQuery == "beta=true") && r.Header.Get("X-Api-Key") == e.capability
 	}
-	if !allowed || e.hits != 1 || e.ctx.Err() != nil {
-		w.WriteHeader(403)
+	if !allowed || e.ctx.Err() != nil {
+		refuseNative(w, http.StatusForbidden)
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
-		w.WriteHeader(400)
+		refuseNative(w, http.StatusBadRequest)
 		return
 	}
 	scope := e.dir
@@ -74,14 +86,14 @@ func (e *nativeExchange) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	directives, err := nativeDirectives(e.client.config, data, e.prompt, scope)
 	if err != nil || !n.current() {
-		w.WriteHeader(403)
+		refuseNative(w, http.StatusForbidden)
 		return
 	}
 	answer := "isolated-" + e.capability[:24]
 	if !e.check {
 		route, body, err := nativePayload(e.client.config, e.payload, directives, e.prompt)
 		if err != nil {
-			w.WriteHeader(400)
+			refuseNative(w, http.StatusBadRequest)
 			return
 		}
 		request, cancel := context.WithCancel(e.ctx)
@@ -91,18 +103,18 @@ func (e *nativeExchange) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, err := e.client.exchange(request, http.MethodPost, route, body, 1<<20)
 		if err != nil {
 			e.err = err
-			w.WriteHeader(502)
+			refuseNative(w, http.StatusBadRequest)
 			return
 		}
 		answer, err = nativeAnswer(n.Provider, e.client.config.Model, raw, e.limit)
 		if err != nil || e.ctx.Err() != nil {
 			e.err = errModel
-			w.WriteHeader(502)
+			refuseNative(w, http.StatusBadRequest)
 			return
 		}
 	}
 	if !n.current() {
-		w.WriteHeader(403)
+		refuseNative(w, http.StatusForbidden)
 		return
 	}
 	if streamNativeText(w, n.Provider, e.client.config.Model, answer) != nil {
@@ -132,12 +144,21 @@ func (c *Client) launchNative(parent context.Context, payload completion, limit 
 	if err != nil {
 		return "", errConfig
 	}
+	held, err := holdFolder(dir)
 	defer func() {
 		if os.RemoveAll(dir) != nil {
 			answer = ""
-			failure = errConfig
+			if failure == nil {
+				failure = errConfig
+			}
+		}
+		if held != nil {
+			held.Close()
 		}
 	}()
+	if err != nil {
+		return "", errConfig
+	}
 	root, err := filepath.EvalSymlinks(dir)
 	if err != nil || !filepath.IsAbs(root) {
 		return "", errConfig

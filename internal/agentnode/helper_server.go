@@ -52,19 +52,22 @@ func (s *LocalHelperServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.listener = listener
 	address := listener.Addr().(*net.TCPAddr)
-	s.baseURL = fmt.Sprintf("http://%s:%d", address.IP.String(), address.Port)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/a2a/call", s.handleCallAgent)
 	mux.HandleFunc("/events", s.handleEvent)
-	s.server = &http.Server{
+	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
+	s.mu.Lock()
+	s.listener = listener
+	s.baseURL = fmt.Sprintf("http://%s:%d", address.IP.String(), address.Port)
+	s.server = server
+	s.mu.Unlock()
 	go func() { // #nosec G118 -- parent context is already canceled; shutdown needs its own bounded context.
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
@@ -72,7 +75,7 @@ func (s *LocalHelperServer) Start(ctx context.Context) error {
 		_ = s.Stop(shutdownCtx)
 	}()
 	go func() {
-		if err := s.server.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			// The node owns lifecycle logging; keep helper silent here.
 		}
 	}()
@@ -96,16 +99,17 @@ func (s *LocalHelperServer) CreateSession(runID string, runCtx *RunContext) *Loc
 	state := &helperSessionState{runID: runID, runCtx: runCtx}
 	s.mu.Lock()
 	s.sessions[token] = state
+	baseURL := s.baseURL
 	s.mu.Unlock()
 	info := &HelperInfo{
-		BaseURL: s.baseURL,
+		BaseURL: baseURL,
 		Token:   token,
 		Headers: map[string]string{
 			"authorization": "Bearer " + token,
 		},
 		Endpoints: HelperEndpoints{
-			CallAgent: s.baseURL + "/a2a/call",
-			Events:    s.baseURL + "/events",
+			CallAgent: baseURL + "/a2a/call",
+			Events:    baseURL + "/events",
 		},
 	}
 	return &LocalHelperSession{

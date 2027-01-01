@@ -105,6 +105,7 @@ func Open(ctx context.Context, cfg Config, channel string) (*Client, error) {
 		return nil, err
 	}
 	c.binding = binding
+	sweepFolders()
 	trial, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := c.probeNative(trial); err != nil {

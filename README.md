@@ -388,6 +388,21 @@ instance, model, principal and policy. A read-only batch child may return up
 to 16,000 Unicode characters. A fixed system message states this limit before
 the unchanged user message. Batch children receive no conversation history.
 
+The native client validates the instructions and prepares the request inside
+the isolated command. The host then builds the model request itself, so these
+settings differ from an ordinary Agent run:
+
+- Reasoning effort, thinking budget and other client model options are not
+  carried over. The model service applies its own defaults.
+- Claude requests always use `max_tokens` 16384, including any reasoning. An
+  answer cut off by this limit fails instead of being delivered in part.
+- One turn, including local checks and the model response, ends after 130
+  seconds. A slow reasoning model can exceed this limit.
+- The host adds the approved history and materials. The native client does not
+  read them.
+
+Try the exact model with representative questions before enrollment.
+
 Materials contain the body followed by one to three verified UTF-8 or static
 PNG files, up to 10 MiB combined for the files. The host acknowledges each
 contiguous segment only after syncing the bytes and receipt. It checks the
