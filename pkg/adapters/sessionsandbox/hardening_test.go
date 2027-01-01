@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -19,6 +20,40 @@ func TestTemporaryRootValidation(t *testing.T) {
 	}
 	if (Config{Mode: "off", TempRoot: "/tmp/private"}).Validate() == nil {
 		t.Fatal("ignored temporary root while mode is off")
+	}
+}
+
+func TestTemporaryDirectoriesHaveOneShortLength(t *testing.T) {
+	c := configForTest(t)
+	lengths := map[int]string{}
+	for number := range 40 {
+		s, err := OpenClient(t.Context(), c, Scope("short", strconv.Itoa(number)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lengths[len(s.Temp())] = s.Temp()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(lengths) != 1 {
+		t.Errorf("the startup check says nothing about longer directories of later orders: %v", lengths)
+	}
+	for length, directory := range lengths {
+		if length+len("/claude-4294967295") > 44 {
+			t.Errorf("%s is too long for accounts with a long number", directory)
+		}
+	}
+}
+
+func TestTemporaryDirectoriesAreGivenByTheirRealPath(t *testing.T) {
+	s, err := OpenClient(t.Context(), configForTest(t), "real path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if resolved, err := filepath.EvalSymlinks(s.Temp()); err != nil || resolved != s.Temp() {
+		t.Fatalf("a sandbox compares real paths, but %s is %s: %v", s.Temp(), resolved, err)
 	}
 }
 
@@ -39,7 +74,7 @@ func TestNativeSandboxConfiguredTemporaryRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Dir(s.temp) != resolved {
+	if filepath.Dir(s.temporary.path) != resolved {
 		t.Fatal("configured temporary storage was ignored")
 	}
 	if out, err := runShell(t, s, `printf temporary > "$TMPDIR/probe"; cat "$TMPDIR/probe"`); err != nil || out != "temporary" {

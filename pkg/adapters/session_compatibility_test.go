@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 )
 
 // These vectors freeze the standard path of Plugin commit
@@ -40,20 +42,20 @@ func TestStandardSessionIdentityMatchesPreExtractionPlugin(t *testing.T) {
 			if test.provider == "codex" {
 				mode = "codex_rpc_v1:" + mode
 			}
-			if err := saveSessionForClientMode(path, test.provider, "workspace", "root-context", "saved-session", mode, 7); err != nil {
+			if err := saveSessionForClientMode(providersession.File{Path: path}, test.provider, "workspace", "root-context", "saved-session", mode, 7); err != nil {
 				t.Fatal(err)
 			}
-			id, generation, changed := loadSessionForClientMode(path, test.provider, "workspace", "root-context", mode)
-			if id != "saved-session" || generation != 7 || changed {
-				t.Fatalf("standard resume changed: %q %d %v", id, generation, changed)
+			resumed, changed, err := loadSessionForClientMode(providersession.File{Path: path}, test.provider, "workspace", "root-context", mode)
+			if err != nil || resumed.SessionID != "saved-session" || resumed.ClientModeGeneration != 7 || changed {
+				t.Fatalf("standard resume changed: %+v %v %v", resumed, changed, err)
 			}
 			record := readSessionStore(path).Sessions[test.key]
 			if record.SessionKeyHash != test.key[:24] || record.ClientMode != mode || record.ClientModeGeneration != 7 {
 				t.Fatalf("persisted record contract changed: %+v", record)
 			}
-			id, generation, changed = loadSessionForClientMode(path, test.provider, "workspace", "root-context", mode+"_delegation_v1_b74172aca8150458c0c1c42b")
-			if id != "" || generation != 8 || !changed {
-				t.Fatalf("permission rotation changed: %q %d %v", id, generation, changed)
+			rotated, changed, err := loadSessionForClientMode(providersession.File{Path: path}, test.provider, "workspace", "root-context", mode+"_delegation_v1_b74172aca8150458c0c1c42b")
+			if err != nil || rotated.SessionID != "" || rotated.ClientModeGeneration != 8 || len(rotated.HistorySeen) != 0 || !changed {
+				t.Fatalf("permission rotation changed: %+v %v %v", rotated, changed, err)
 			}
 		})
 	}
@@ -66,9 +68,9 @@ func TestLegacyStandardSessionKeepsGenerationAndMode(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id, generation, changed := loadSessionForClientMode(path, "claude", "workspace", "root-context", "standard")
-	if id != "legacy" || generation != 1 || changed {
-		t.Fatalf("legacy bridge session changed: %q %d %v", id, generation, changed)
+	legacy, changed, err := loadSessionForClientMode(providersession.File{Path: path}, "claude", "workspace", "root-context", "standard")
+	if err != nil || legacy.SessionID != "legacy" || legacy.ClientModeGeneration != 1 || changed {
+		t.Fatalf("legacy bridge session changed: %+v %v %v", legacy, changed, err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || string(after) != string(raw) {

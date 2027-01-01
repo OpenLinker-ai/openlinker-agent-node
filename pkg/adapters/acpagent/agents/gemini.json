@@ -1,0 +1,23 @@
+{
+  "id": "gemini",
+  "name": "Gemini CLI",
+  "command": "gemini",
+  "args": ["--acp"],
+  "model_args": ["--model", "{model}"],
+  "version_args": ["--version"],
+  "minimum_version": "0.74.1",
+  "install_hint": "npm install -g @google/gemini-cli",
+  "isolated_env": {"GEMINI_CLI_TRUST_WORKSPACE": "true"},
+  "model_access": {
+    "api_key_env": "GEMINI_API_KEY",
+    "base_url_env": "GOOGLE_GEMINI_BASE_URL",
+    "upstream": "https://generativelanguage.googleapis.com",
+    "auth_header": "x-goog-api-key",
+    "auth_errors": ["API_KEY_INVALID"],
+    "routes": [
+      {"method": "POST", "path": "/v1beta/models/*:generateContent"},
+      {"method": "POST", "path": "/v1beta/models/*:streamGenerateContent"},
+      {"method": "POST", "path": "/v1beta/models/*:countTokens"}
+    ]
+  }
+}

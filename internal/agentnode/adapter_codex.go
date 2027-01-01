@@ -46,16 +46,19 @@ type CodexAdapter struct {
 	// ContinueOnMaxMessages opts into one same-thread follow-up turn after an
 	// upstream max_messages stop. Off by default.
 	ContinueOnMaxMessages bool
+
+	HostAuthWaitStatusEvent bool
 }
 
 func (a *CodexAdapter) native() *NativeAdapter {
 	a.once.Do(func() {
 		a.adapter = &NativeAdapter{invitedCallerPolicy: a.invitedCallerPolicy, policy: a.policy, Config: agentexec.ProviderConfig{
 			Provider: "codex", Bin: a.CodexBin, Workspace: a.Workspace,
-			CodexBaseURL:        a.BaseURL,
-			SessionIsolation:    a.SessionIsolation,
-			HostAuthConcurrency: a.HostAuthConcurrency,
-			Sandbox:             a.Sandbox, CodexApproval: a.Approval, Model: a.Model,
+			CodexBaseURL:            a.BaseURL,
+			SessionIsolation:        a.SessionIsolation,
+			HostAuthConcurrency:     a.HostAuthConcurrency,
+			HostAuthWaitStatusEvent: a.HostAuthWaitStatusEvent,
+			Sandbox:                 a.Sandbox, CodexApproval: a.Approval, Model: a.Model,
 			WebSearch: a.WebSearch, CodexImageInput: a.ImageInput, CodexFileInput: a.FileInput, CodexImageInputDoH: a.ImageInputDoH,
 			CodexImageInputTrustedSources: a.ImageTrustedSources, CodexImageInputTrustedOnly: a.ImageTrustedOnly,
 			CodexImageInputCAFile: a.ImageCAFile,
@@ -75,11 +78,21 @@ func (a *CodexAdapter) Preflight(ctx context.Context) error {
 	return a.native().Preflight(ctx)
 }
 
+func (a *CodexAdapter) IsolationLimitations() []string { return a.native().IsolationLimitations() }
+
 func (a *CodexAdapter) RuntimeFeatures() []string {
 	if a.MockResponse != "" {
 		return nil
 	}
 	return a.native().RuntimeFeatures()
+}
+
+func (a *CodexAdapter) StopLeftovers(ctx context.Context) (int, error) {
+	return a.native().StopLeftovers(ctx)
+}
+
+func (a *CodexAdapter) MaintainSessions(ctx context.Context) (sessionsandbox.MaintenanceReport, error) {
+	return a.native().MaintainSessions(ctx)
 }
 
 func (a *CodexAdapter) Run(ctx context.Context, input any, run RunContext) (any, error) {

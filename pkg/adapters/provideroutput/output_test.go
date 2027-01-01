@@ -35,6 +35,33 @@ func TestTailRetainsLatestBytesWithoutRejectingDiagnostics(t *testing.T) {
 	}
 }
 
+func TestALineThatLostItsBeginningIsLeftOut(t *testing.T) {
+	filled := strings.Repeat("x", MaxDiagnosticBytes)
+	for name, test := range map[string]struct {
+		writes []string
+		want   string
+	}{
+		"nothing lost":            {[]string{"first line\nsecond ", "line\n"}, "first line\nsecond line\n"},
+		"exactly full":            {[]string{filled}, filled},
+		"lost in one write":       {[]string{"lost" + filled[:MaxDiagnosticBytes-8] + "\nlast line"}, "last line"},
+		"lost by a later write":   {[]string{"first line", filled[:MaxDiagnosticBytes-16], "\nlast line"}, "last line"},
+		"lost before short lines": {[]string{filled, "\none", "\ntwo\n"}, "one\ntwo\n"},
+		"lost before no more":     {[]string{filled, "\nlast line", ""}, "last line"},
+		"a line written over":     {[]string{filled, "\r10%\r20%"}, "10%\r20%"},
+		"a single endless line":   {[]string{filled, "end"}, ""},
+	} {
+		var tail Tail
+		for _, text := range test.writes {
+			if n, err := tail.Write([]byte(text)); n != len(text) || err != nil {
+				t.Fatalf("%s: write = %d, %v", name, n, err)
+			}
+		}
+		if got := tail.WholeLines(); got != test.want {
+			t.Errorf("%s: %d bytes %.60q, want %d bytes %.60q", name, len(got), got, len(test.want), test.want)
+		}
+	}
+}
+
 func TestTailCopiesCallerInput(t *testing.T) {
 	for _, size := range []int{16, MaxDiagnosticBytes + 1} {
 		var tail Tail

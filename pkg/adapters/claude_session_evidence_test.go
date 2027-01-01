@@ -156,7 +156,11 @@ func TestClaudeSessionEvidenceAbsentWhenProcessDoesNotSucceed(t *testing.T) {
 				Bin: bin, Workspace: dir, Timeout: 5 * time.Second, SessionReuse: true, SessionStore: store,
 				Env: []string{"PATH=/usr/bin:/bin", "HOME=" + dir},
 			}}).Run(ctx, sessionTestRun(RunContext{Conversation: &ConversationContext{SessionKey: "synthetic-context"}}))
-			if err == nil || result.Output != nil || result.Status != "" {
+			if scenario == "missing-summary" {
+				if err != nil || result.Error == nil || result.Error.Code != "PROVIDER_INCOMPLETE" || result.Status != "failed" || result.Output != nil {
+					t.Fatalf("an empty answer was not reported: %v %+v", err, result)
+				}
+			} else if err == nil || result.Output != nil || result.Status != "" {
 				t.Fatal("unsuccessful process manufactured successful session evidence")
 			}
 			_, statErr := os.Stat(filepath.Join(dir, "executed"))

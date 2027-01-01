@@ -5,6 +5,7 @@ package providertest
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,10 +76,23 @@ func StartRPCFixture(scenario string) *RPCFixture {
 			os.Exit(2)
 		}
 		f.logFile(".requests", string(message.Params)+" "+message.Method+"\n", true)
+		if scenario == "silent" || scenario == "silent-thread" && message.Method == "thread/start" {
+			io.Copy(io.Discard, os.Stdin)
+			os.Exit(0)
+		}
 		switch message.Method {
 		case "initialize":
+			if scenario == "slow-start" {
+				time.Sleep(time.Second)
+			}
 			f.reply(message, map[string]any{"userAgent": "fixture"})
 		case "initialized":
+		case "config/read":
+			settings := json.RawMessage(`{"config":{}}`)
+			if raw, err := os.ReadFile(strings.TrimSuffix(f.log, ".trace") + ".config"); err == nil {
+				settings = raw
+			}
+			f.reply(message, settings)
 		case "plugin/install":
 			if !strings.HasPrefix(scenario, "plugin-install") {
 				os.Exit(3)
@@ -172,13 +186,40 @@ func (f *RPCFixture) logFile(suffix, text string, appendFile bool) {
 func (f *RPCFixture) item(method string, item map[string]any) {
 	f.event(method, map[string]any{"threadId": FixtureThread, "turnId": FixtureTurn, "item": item})
 }
-func (f *RPCFixture) Finish(answer string) {
-	f.item("item/completed", map[string]any{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": answer})
-	status := "completed"
-	if f.scenario == "failed" {
-		status = "failed"
+func (f *RPCFixture) search(method, status string) {
+	f.item(method, map[string]any{"id": "tool", "type": "webSearch", "query": "private query must not be emitted", "status": status})
+}
+func FailedCodexTurn(info any, message string) string {
+	raw, err := json.Marshal(map[string]any{"message": message, "codexErrorInfo": info, "additionalDetails": nil})
+	if err != nil {
+		panic(err)
 	}
-	f.event("turn/completed", map[string]any{"threadId": FixtureThread, "turn": map[string]any{"id": FixtureTurn, "status": status, "items": []any{}}})
+	return failedTurnPrefix + base64.StdEncoding.EncodeToString(raw)
+}
+
+const failedTurnPrefix = "failed-turn:"
+
+func (f *RPCFixture) Finish(answer string) {
+	if f.scenario != "no-answer" {
+		f.item("item/completed", map[string]any{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": answer})
+	}
+	turn := map[string]any{"id": FixtureTurn, "status": "completed", "items": []any{}}
+	if encoded, failed := strings.CutPrefix(f.scenario, failedTurnPrefix); failed {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			os.Exit(2)
+		}
+		turn["status"], turn["error"] = "failed", json.RawMessage(raw)
+	}
+	switch f.scenario {
+	case "failed":
+		turn["status"] = "failed"
+	case "unknown-status":
+		turn["status"] = "somethingNew"
+	case "slow-turn":
+		time.Sleep(3500 * time.Millisecond)
+	}
+	f.event("turn/completed", map[string]any{"threadId": FixtureThread, "turn": turn})
 	io.Copy(io.Discard, os.Stdin)
 	if f.scenario == "shutdown-drain" {
 		// A final large notification arrives only after the shutdown request.
@@ -319,6 +360,12 @@ func CodexRPCFixtureProcess() {
 		f.logFile(".limit-sent", strconv.FormatInt(time.Now().UnixNano(), 10), false)
 		notify(FixtureThread, FixtureTurn)
 	}
+	if scenario == "cancel-busy" {
+		for range 50 {
+			f.search("item/started", "inProgress")
+			f.search("item/completed", "completed")
+		}
+	}
 	if strings.HasPrefix(scenario, "cancel") || strings.HasPrefix(scenario, "message-limit") {
 		if scenario == "cancel-ignore" || scenario == "message-limit-ignore" {
 			io.Copy(io.Discard, os.Stdin)
@@ -361,7 +408,15 @@ func CodexRPCFixtureProcess() {
 		io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
 	}
-	f.item("item/started", map[string]any{"id": "tool", "type": "webSearch", "query": "private query must not be emitted", "status": "inProgress"})
+	f.search("item/started", "inProgress")
+	if scenario == "chatty" {
+		for line := range 5000 {
+			f.event("item/commandExecution/outputDelta", map[string]any{"threadId": FixtureThread, "turnId": FixtureTurn, "itemId": "tool", "delta": fmt.Sprintln(line)})
+			if line%50 == 0 {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
 	if scenario == "progress" {
 		for {
 			if _, err := os.Stat(f.log + ".release"); err == nil {
@@ -370,7 +425,7 @@ func CodexRPCFixtureProcess() {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	f.item("item/completed", map[string]any{"id": "tool", "type": "webSearch", "query": "private query must not be emitted", "status": "completed"})
+	f.search("item/completed", "completed")
 	// Different scopes, nested output, commentary and incomplete messages cannot
 	// replace the completed final agent answer.
 	f.event("item/completed", map[string]any{"threadId": "wrong", "turnId": FixtureTurn, "item": map[string]any{"type": "agentMessage", "text": "wrong thread"}})

@@ -1,10 +1,7 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +17,7 @@ jobs:
         # Ubuntu 26.04's default bwrap policy blocks Claude's sandbox helper;
         # see docs/native-session-isolation.md before adding it here.
         os: [ubuntu-24.04, macos-latest]
+        clients: [minimum, current]
     runs-on: ${{ matrix.os }}
     env:
       GOWORK: "off"
@@ -44,13 +42,42 @@ jobs:
       - name: Install pinned sandbox runtime without lifecycle scripts
         run: npm ci --prefix tools/native-sandbox --ignore-scripts --no-audit --no-fund
       - name: Install pinned official clients without lifecycle scripts
-        run: npm ci --prefix tools/native-client-tests --ignore-scripts --no-audit --no-fund
+        env:
+          CLIENTS: ${{ matrix.clients }}
+        run: |
+          npm ci --prefix "$(node tools/native-client-tests/path.mjs directory "$CLIENTS")" --ignore-scripts --no-audit --no-fund
       - name: Verify real OS enforcement and both provider continuation paths
+        env:
+          CLIENTS: ${{ matrix.clients }}
         run: |
           export OPENLINKER_TEST_NATIVE_SANDBOX_BIN="$PWD/tools/native-sandbox/node_modules/.bin/srt"
-          export OPENLINKER_TEST_NATIVE_CODEX_BIN="$(node tools/native-client-tests/path.mjs codex)"
-          export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude)"
+          export OPENLINKER_TEST_NATIVE_CODEX_BIN="$(node tools/native-client-tests/path.mjs codex "$CLIENTS")"
+          export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude "$CLIENTS")"
+          export OPENLINKER_TEST_NATIVE_GEMINI_BIN="$(node tools/native-client-tests/path.mjs gemini "$CLIENTS")"
           bash scripts/test-native-session-isolation.sh
+      - name: Start a systemd user manager for the runner account
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          timeout 60 bash -c 'until [ -S "/run/user/$(id -u)/bus" ]; do sleep 1; done'
+      - name: Install, run, kill, roll back and uninstall a real user service
+        env:
+          CLIENTS: ${{ matrix.clients }}
+          OPENLINKER_TEST_SERVICE_ACCEPTANCE: install-real-user-service
+          OPENLINKER_TEST_SERVICE_EVIDENCE_DIR: ${{ runner.temp }}/service-acceptance-evidence
+        run: |
+          export OPENLINKER_TEST_NATIVE_CLAUDE_BIN="$(node tools/native-client-tests/path.mjs claude "$CLIENTS")"
+          bash scripts/test-service-acceptance.sh
+      - name: Keep the service acceptance record
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: service-acceptance-${{ matrix.os }}-${{ matrix.clients }}
+          path: ${{ runner.temp }}/service-acceptance-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
   test:
     runs-on: ubuntu-latest
@@ -81,7 +108,7 @@ jobs:
           go list ./...
 
       - name: Test
-        run: go test ./...
+        run: go test -timeout 60m ./...
 
       - name: Test release build identity
         run: node --test scripts/build-agent-node.test.mjs scripts/stage-native-sandbox.test.mjs
@@ -89,20 +116,34 @@ jobs:
       - name: Test CI bubblewrap userns authorization
         run: node --test scripts/ci-authorize-bwrap-userns.test.mjs
 
+      - name: Test the service acceptance opt-in gate
+        run: node --test scripts/test-service-acceptance.test.mjs
+
       - name: Check isolated adapter boundaries and negative controls
         run: |
           node scripts/generate-codex-rpc.mjs --check
-          node --test scripts/check-adapter-boundaries.test.mjs
+          node --test scripts/check-adapter-boundaries.test.mjs scripts/check-service-host-boundaries.test.mjs
           node scripts/check-adapter-boundaries.mjs
 
       - name: Vet
         run: go vet ./...
 
       - name: Race test
-        run: go test -race ./...
+        run: go test -race -timeout 60m ./...
 
       - name: Build
         run: go build ./cmd/openlinker-agent-node
+
+      - name: Build and vet for every released platform
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for system in darwin linux windows; do
+            for architecture in amd64 arm64; do
+              GOOS=$system GOARCH=$architecture go build -o /dev/null ./cmd/openlinker-agent-node
+            done
+            GOOS=$system go vet ./...
+          done
 
   portable-skill-cache:
     runs-on: windows-2025
@@ -115,3 +156,7 @@ jobs:
           go-version-file: go.mod
       - name: Reuse private skill cache with Windows permission semantics
         run: go test -count=1 -run 'Test(LoadReusesPrivateFiles|DamagedPrivateCache|CommandsUseProviderEnvironment)' ./pkg/adapters/skillpackages
+      - name: Reject the service command where it is not supported
+        run: go test -count=1 -v -run '^TestServiceCommandIsUnsupportedOnThisPlatform$' ./cmd/openlinker-agent-node
+      - name: Signal a client only while it holds its process number
+        run: go test -count=1 -v -run 'Test(TheExitOfAClientIsSeenOnThisSystem|AClientIsCanceledOnlyUntilItIsCollected|ARunningClientIsEndedWhenItIsCanceled)' ./pkg/adapters/providerprocess

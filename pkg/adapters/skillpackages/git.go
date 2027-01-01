@@ -69,7 +69,7 @@ func protectSkillPackageCache(ctx context.Context, workspace string) error {
 			environment = append(environment, entry)
 		}
 	}
-	environment = append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_OPTIONAL_LOCKS=0")
+	environment = append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none")
 	git := func(args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.fsmonitor=false", "-C", workspace, "--git-dir=" + gitdir, "--work-tree=" + workspace}, args...)...)
 		cmd.Env = environment

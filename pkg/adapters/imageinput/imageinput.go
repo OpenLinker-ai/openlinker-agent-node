@@ -343,6 +343,8 @@ type Fetcher struct {
 	TLS      *tls.Config
 	Timeout  time.Duration
 	MaxBytes int64
+
+	OpenWorkspace func() (*os.Root, error)
 }
 
 // Materialize downloads every field into <workspace>/.openlinker-inputs/<random>/.
@@ -378,7 +380,11 @@ func (f Fetcher) Materialize(ctx context.Context, workspace string, fields []Fie
 			return nil, forKind(field.Kind, err)
 		}
 	}
-	root, err := os.OpenRoot(absolute)
+	open := f.OpenWorkspace
+	if open == nil {
+		open = func() (*os.Root, error) { return os.OpenRoot(absolute) }
+	}
+	root, err := open()
 	if err != nil {
 		return nil, fmt.Errorf("input workspace: %w", err)
 	}

@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -43,6 +45,7 @@ type PreparedCommand struct {
 	// Native factories opt into host-side descendant tracking. Container
 	// factories retain their own process namespace and cleanup authority.
 	TrackNativeDescendants bool
+	Started                func(*os.Process) (func() error, error)
 }
 
 type Config struct {
@@ -51,6 +54,7 @@ type Config struct {
 	Prepare                                     func(context.Context) (PreparedCommand, error)
 	SessionID, Prompt, Sandbox, Model, Approval string
 	Persistent                                  bool
+	StartLimit                                  time.Duration
 	// LocalImages are host paths sent as localImage inputs after the prompt
 	// text in this turn only. Empty keeps the text-only turn unchanged.
 	LocalImages []string
@@ -79,6 +83,8 @@ type Config struct {
 // messageLimitSettle bounds the wait for the stopped turn to end before a
 // continuation turn may start on the same thread.
 const messageLimitSettle = 2 * time.Second
+
+var trackDescendants = providerprocess.TrackDescendants
 
 func Run(ctx context.Context, config Config) (threadID, final string, resultErr error) {
 	if err := ctx.Err(); err != nil {
@@ -119,21 +125,39 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 		_ = stdout.Close()
 		return "", "", err
 	}
-	if err := command.Start(); err != nil {
+	process, err := providerprocess.Start(command)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return "", "", err
 	}
 	finishDescendants := func() error { return nil }
-	if prepared.TrackNativeDescendants {
-		finishDescendants, err = providerprocess.TrackDescendants(command.Process)
-		if err != nil {
-			stop()
-			_ = stdin.Close()
-			_ = stdout.Close()
-			_ = command.Wait()
-			return "", "", err
+	var finishStarted func() error
+	giveUp := func(reason error) (string, string, error) {
+		stop()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		remains := finishDescendants()
+		_ = process.WaitAndEndGroup()
+		if remains = errors.Join(remains, providerprocess.StopAfterExit(command.ProcessState, finishStarted)); remains != nil {
+			reason = errors.Join(reason, ErrProcessCleanup, remains)
 		}
+		return "", "", reason
+	}
+	var refused error
+	if prepared.TrackNativeDescendants {
+		finish, err := trackDescendants(command.Process)
+		if err == nil {
+			finishDescendants = finish
+		}
+		refused = err
+	}
+	if prepared.Started != nil {
+		finish, err := prepared.Started(command.Process)
+		finishStarted, refused = finish, errors.Join(refused, err)
+	}
+	if refused != nil {
+		return giveUp(refused)
 	}
 	client := codexrpc.New(stdin, stdout, func() { stop(); _ = stdin.Close(); _ = stdout.Close() })
 	turnID := ""
@@ -168,29 +192,45 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 		if err := finishDescendants(); err != nil {
 			resultErr = errors.Join(resultErr, ErrProcessCleanup, err)
 		}
-		_ = command.Wait()
+		_ = process.WaitAndEndGroup()
+		if err := providerprocess.StopAfterExit(command.ProcessState, finishStarted); err != nil {
+			resultErr = errors.Join(resultErr, ErrProcessCleanup, err)
+		}
 		if resultErr == nil {
 			if err := client.Err(); err != nil && !errors.Is(err, io.EOF) {
 				resultErr = err
 			}
 		}
 	}()
+	starting := ctx
+	if config.StartLimit > 0 {
+		var started context.CancelFunc
+		starting, started = context.WithTimeout(ctx, config.StartLimit)
+		defer started()
+	}
+	startFailure := func(err error) error {
+		if starting.Err() != nil && ctx.Err() == nil {
+			return fmt.Errorf("%w within %s", ErrUnresponsive, config.StartLimit)
+		}
+		return err
+	}
 	var initialized codexrpc.InitializeResponse
-	if err := client.Call(ctx, "initialize", codexrpc.InitializeParams{
+	if err := client.Call(starting, "initialize", codexrpc.InitializeParams{
 		ClientInfo: codexrpc.ClientInfo{Name: "openlinker_worker", Version: "1"},
 		Capabilities: &codexrpc.InitializeCapabilities{OptOutNotificationMethods: []string{
 			"item/agentMessage/delta", "item/reasoning/summaryTextDelta",
 			"item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
+			"item/commandExecution/outputDelta",
 		}},
 	}, &initialized); err != nil {
-		return "", "", err
+		return "", "", startFailure(err)
 	}
-	if err := client.Notify(ctx, "initialized", struct{}{}); err != nil {
-		return "", "", err
+	if err := client.Notify(starting, "initialized", struct{}{}); err != nil {
+		return "", "", startFailure(err)
 	}
 	if config.BeforeThread != nil {
-		if err := config.BeforeThread(ctx, client); err != nil {
-			return "", "", err
+		if err := config.BeforeThread(starting, client); err != nil {
+			return "", "", startFailure(err)
 		}
 	}
 	approval := json.RawMessage(`"never"`)
@@ -210,27 +250,27 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 	}
 	if sessionID != "" {
 		var resumed codexrpc.ThreadResumeResponse
-		err := client.Call(ctx, "thread/resume", codexrpc.ThreadResumeParams{Config: config.ThreadConfig, ThreadID: sessionID, Cwd: &workspace, Sandbox: modeOverride, ApprovalPolicy: &approval, Model: modelOverride, ExcludeTurns: boolPtr(true)}, &resumed)
+		err := client.Call(starting, "thread/resume", codexrpc.ThreadResumeParams{Config: config.ThreadConfig, ThreadID: sessionID, Cwd: &workspace, Sandbox: modeOverride, ApprovalPolicy: &approval, Model: modelOverride, ExcludeTurns: boolPtr(true)}, &resumed)
 		if err != nil {
 			var rpcErr *codexrpc.Error
 			if errors.As(err, &rpcErr) && rpcErr.Code == -32600 && (rpcErr.Message == "no rollout found for thread id "+sessionID || rpcErr.Message == "thread not found: "+sessionID) {
 				return "", "", ErrSessionMissing
 			}
-			return "", "", err
+			return "", "", startFailure(err)
 		}
 		threadID = resumed.Thread.ID
 		if threadID != sessionID {
-			return "", "", errors.New("Codex resumed a different thread")
+			return "", "", codexrpc.ProtocolError("Codex resumed a different thread")
 		}
 	} else {
 		var started codexrpc.ThreadStartResponse
-		if err := client.Call(ctx, "thread/start", codexrpc.ThreadStartParams{Config: config.ThreadConfig, Cwd: &workspace, Sandbox: modeOverride, ApprovalPolicy: &approval, Model: modelOverride, Ephemeral: boolPtr(!persistent)}, &started); err != nil {
-			return "", "", err
+		if err := client.Call(starting, "thread/start", codexrpc.ThreadStartParams{Config: config.ThreadConfig, Cwd: &workspace, Sandbox: modeOverride, ApprovalPolicy: &approval, Model: modelOverride, Ephemeral: boolPtr(!persistent)}, &started); err != nil {
+			return "", "", startFailure(err)
 		}
 		threadID = started.Thread.ID
 	}
 	if strings.TrimSpace(threadID) == "" || len(threadID) > 256 {
-		return "", "", errors.New("Codex returned an invalid thread ID")
+		return "", "", codexrpc.ProtocolError("Codex returned an invalid thread ID")
 	}
 	turnRequested = true
 	var turn codexrpc.TurnStartResponse
@@ -244,7 +284,7 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 	}
 	turnID = turn.Turn.ID
 	if strings.TrimSpace(turnID) == "" || len(turnID) > 256 {
-		return threadID, "", errors.New("Codex returned an invalid turn ID")
+		return threadID, "", codexrpc.ProtocolError("Codex returned an invalid turn ID")
 	}
 	observe := config.Observer
 	handle := func(event codexrpc.Message) (bool, error) {
@@ -254,7 +294,7 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 			// schema fields; arbitrary nested tool output cannot select a session.
 			var item codexrpc.ItemCompletedNotification
 			if json.Unmarshal(event.Params, &item) != nil {
-				return false, errors.New("Codex emitted an invalid item event")
+				return false, codexrpc.ProtocolError("Codex emitted an invalid item event")
 			}
 			if item.ThreadID != threadID || item.TurnID != turnID {
 				return false, nil
@@ -282,7 +322,7 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 		case "error":
 			var failure codexrpc.ErrorNotification
 			if json.Unmarshal(event.Params, &failure) != nil {
-				return false, errors.New("Codex emitted an invalid error notification")
+				return false, codexrpc.ProtocolError("Codex emitted an invalid error notification")
 			}
 			if failure.ThreadID != threadID || failure.TurnID != turnID {
 				return false, nil
@@ -301,7 +341,7 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 		case "turn/completed":
 			var completed codexrpc.TurnCompletedNotification
 			if json.Unmarshal(event.Params, &completed) != nil {
-				return false, errors.New("Codex emitted an invalid completed turn")
+				return false, codexrpc.ProtocolError("Codex emitted an invalid completed turn")
 			}
 			if completed.ThreadID != threadID || completed.Turn.ID != turnID {
 				return false, nil
@@ -315,15 +355,17 @@ func Run(ctx context.Context, config Config) (threadID, final string, resultErr 
 					}
 				}
 				if final == "" {
-					return true, errors.New("Codex completed without a final message")
+					return true, ErrNoAnswer
 				}
 				return true, nil
 			case "interrupted":
 				return true, context.Canceled
 			case "failed":
-				return true, errors.New("Codex reported a failed turn")
+				final = ""
+				return true, failedTurn(completed.Turn.Error)
 			default:
-				return true, errors.New("Codex completed with an invalid turn status")
+				final = ""
+				return true, codexrpc.ProtocolError("Codex completed with an invalid turn status")
 			}
 		}
 		return false, nil

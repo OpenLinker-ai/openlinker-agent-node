@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
 )
@@ -50,15 +49,23 @@ func validateSessionIsolation(c ProviderConfig) error {
 // CheckSessionIsolation validates the tool boundary before Worker startup.
 // Authentication remains owned by the installed client; no login is performed.
 func CheckSessionIsolation(ctx context.Context, c ProviderConfig) error {
+	_, err := VerifySessionIsolation(ctx, c)
+	return err
+}
+
+func VerifySessionIsolation(ctx context.Context, c ProviderConfig) (limitations []string, err error) {
 	if err := validateSessionIsolation(c); err != nil {
-		return err
+		return nil, err
 	}
 	if !c.SessionIsolation.Enabled() {
-		return nil
+		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	return checkNativeToolSandbox(ctx, c)
+	if c.Provider == "acp" {
+		if err := validateAgentSettings(c); err != nil {
+			return nil, err
+		}
+	}
+	return checkClientSandbox(ctx, c)
 }
 
 func prepareIsolatedSession(ctx context.Context, c ProviderConfig, r RunContext) (ProviderConfig, func() error, error) {
@@ -73,7 +80,12 @@ func prepareIsolatedSession(ctx context.Context, c ProviderConfig, r RunContext)
 		r.Conversation == nil || r.Conversation.Source != "core" || strings.TrimSpace(r.Conversation.SessionKey) == "" || r.Conversation.CurrentRunID != r.RunID {
 		return c, noop, errors.New("native isolation requires trusted Core principal, Agent and current conversation authority")
 	}
-	env, err := nativeClientEnvironment(c)
+	seller := c
+	c.seller = &seller
+	if c.Provider == "acp" {
+		return openAgentSession(ctx, c, r)
+	}
+	c, err := withNativeClientEnvironment(c)
 	if err != nil {
 		return c, noop, err
 	}
@@ -85,7 +97,6 @@ func prepareIsolatedSession(ctx context.Context, c ProviderConfig, r RunContext)
 	c.sandbox = s
 	c.Workspace = s.Workspace()
 	c.SessionStore = s.Store()
-	c.Env = env
 	c.toolPolicy, err = newNativeToolPolicy(c, s)
 	if err != nil {
 		_ = s.Close()
@@ -97,6 +108,7 @@ func prepareIsolatedSession(ctx context.Context, c ProviderConfig, r RunContext)
 	}
 	if c.Provider == "claude" {
 		c.Permission = "default"
+		s.ReopenInWorkspace(".claude")
 	}
 	return c, s.Close, nil
 }

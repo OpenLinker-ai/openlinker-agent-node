@@ -40,15 +40,9 @@ func prepareNativeCredentials(config agentexec.ProviderConfig) (agentexec.Provid
 		return config, errors.New("ANTHROPIC_API_KEY and ANTHROPIC_API_KEY_FILE are mutually exclusive")
 	}
 	if path != "" {
-		if runtime.GOOS == "windows" {
-			return config, errors.New("ANTHROPIC_API_KEY_FILE requires POSIX private-file checks; use ANTHROPIC_API_KEY on Windows (DACL validation is not implemented)")
-		}
 		var err error
-		key, err = appfiles.ReadPrivateSecret(path)
-		if err != nil {
-			// File errors may contain private paths. Report the policy, not the
-			// path or secret bytes, in startup diagnostics and Run errors.
-			return config, errors.New("ANTHROPIC_API_KEY_FILE must be a readable, nonempty private regular file owned by the current user (no symlinks, at most 64 KiB)")
+		if key, err = readKeyFile("ANTHROPIC_API_KEY_FILE", "ANTHROPIC_API_KEY", path); err != nil {
+			return config, err
 		}
 	}
 	if key == "" && required {
@@ -67,4 +61,29 @@ func prepareNativeCredentials(config agentexec.ProviderConfig) (agentexec.Provid
 		config.Env = append(config.Env, "ANTHROPIC_API_KEY="+key)
 	}
 	return config, nil
+}
+
+func AgentTokenFromEnv(get EnvLookup) (string, error) {
+	const variable, file = "OPENLINKER_AGENT_TOKEN", "OPENLINKER_AGENT_TOKEN_FILE"
+	token, path := strings.TrimSpace(get(variable)), strings.TrimSpace(get(file))
+	if path == "" {
+		return token, nil
+	}
+	if token != "" {
+		return "", errors.New(variable + " and " + file + " are mutually exclusive")
+	}
+	return readKeyFile(file, variable, path)
+}
+
+// File errors may contain private paths. Report the policy, not the path or
+// secret bytes, in startup diagnostics and Run errors.
+func readKeyFile(setting, alternative, path string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return "", errors.New(setting + " requires POSIX private-file checks; use " + alternative + " on Windows (DACL validation is not implemented)")
+	}
+	key, err := appfiles.ReadPrivateSecret(path)
+	if err != nil {
+		return "", errors.New(setting + " must be a readable, nonempty private regular file owned by the current user (no symlinks, at most 64 KiB)")
+	}
+	return key, nil
 }

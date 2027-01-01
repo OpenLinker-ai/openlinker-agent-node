@@ -250,8 +250,8 @@ func TestVersionAtLeastRejectsPrereleasesAndMalformedNumbers(t *testing.T) {
 		{"0.152.9", false}, {"1.0.0-alpha", false}, {"0.153", false},
 		{"0.153.bad", false}, {"0.bad.0", false}, {"bad.0.0", false},
 	} {
-		if got := versionAtLeast(test.version, MinimumCodexVersion); got != test.want {
-			t.Errorf("versionAtLeast(%q) = %t, want %t", test.version, got, test.want)
+		if got := AtLeast(test.version, MinimumCodexVersion); got != test.want {
+			t.Errorf("AtLeast(%q) = %t, want %t", test.version, got, test.want)
 		}
 	}
 }

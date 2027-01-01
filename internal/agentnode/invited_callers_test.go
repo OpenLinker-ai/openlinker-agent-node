@@ -68,12 +68,13 @@ func TestInvitedCallersNativeFeatures(t *testing.T) {
 			t.Run(provider+"/"+mode, func(t *testing.T) {
 				env := defaultIsolationEnv(t, provider)
 				env["OPENLINKER_AGENT_NODE_SESSION_ISOLATION"] = mode
-				checkInvitedCallerFeatures(t, env, base)
+				isolated := append(slices.Clone(base), "session_isolation.v1")
+				checkInvitedCallerFeatures(t, env, isolated)
 				env[invitedCallerSwitch] = "on"
 				if provider == "claude" {
 					env["OPENLINKER_AGENT_NODE_CODEX_MOCK_RESPONSE"] = "ignored"
 				}
-				checkInvitedCallerFeatures(t, env, append(slices.Clone(base), invitedCallerFeature))
+				checkInvitedCallerFeatures(t, env, append(slices.Clone(isolated), invitedCallerFeature))
 			})
 		}
 	}

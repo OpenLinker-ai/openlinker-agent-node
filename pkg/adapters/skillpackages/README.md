@@ -22,6 +22,14 @@ readable paths through any tool sandbox. No credential/state directory is shared
 Tests cover the leaf's immutable/concurrent filesystem operations. Each consumer
 also tests its actual Provider entrypoints; leaf tests are not execution acceptance.
 
+A product whose Provider runs commands in the same workspace under a sandbox sets
+`Request.WithoutGit`: a repository left there by a command may name programs, and Git would
+start them outside of that sandbox. The cache then relies on its own .gitignore. With
+`Request.Repair` the product replaces a cache directory that such a command locked, damaged or
+turned into something else. Load calls it at most once and then tries again. With
+`Request.OpenWorkspace` the product hands over the workspace it has already opened, so the
+private cache stays in that directory even if another one has taken its path meanwhile.
+
 Same-UID processes can chmod files. Corrupt private cache trees are left untouched;
 loading selects a fresh verified recovery copy and rotates the provider session.
 Recovery copies are reused while valid, with bounded discovery. This repairs stale

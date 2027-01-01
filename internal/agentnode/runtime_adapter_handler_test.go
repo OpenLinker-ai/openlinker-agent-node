@@ -1,12 +1,15 @@
 package agentnode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	stdlog "log"
 	"strings"
 	"testing"
 
+	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -32,6 +35,29 @@ func TestRuntimeAdapterHandlerPreservesAdapterErrors(t *testing.T) {
 				t.Fatalf("adapter result = %#v", result)
 			}
 		})
+	}
+}
+
+func TestRuntimeAdapterHandlerLogsCleanupFailuresHiddenByCancellation(t *testing.T) {
+	var log bytes.Buffer
+	for _, test := range []struct {
+		err    error
+		logged bool
+	}{
+		{err: errors.Join(context.Canceled, agentexec.ErrSessionProcessesRemain), logged: true},
+		{err: context.Canceled},
+	} {
+		log.Reset()
+		handler := runtimeAdapterHandler{node: &Node{Logger: stdlog.New(&log, "", 0), Adapter: AdapterFunc(func(context.Context, any, RunContext) (any, error) {
+			return nil, test.err
+		})}}
+		result, err := handler.Handle(context.Background(), openlinker.RuntimeContext{RunID: "run-cleanup"})
+		if err != nil || result.Error == nil || result.Error.Code != "ADAPTER_CANCELED" {
+			t.Fatalf("cancellation outcome changed: %v %+v", err, result)
+		}
+		if logged := strings.Contains(log.String(), "run-cleanup") && strings.Contains(log.String(), "cleanup"); logged != test.logged {
+			t.Fatalf("operator log = %q, want logged=%t", log.String(), test.logged)
+		}
 	}
 }
 

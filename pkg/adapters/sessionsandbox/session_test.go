@@ -37,6 +37,7 @@ func TestNativeConfigurationRejectsWeakOrAmbiguousPolicy(t *testing.T) {
 		func(c *Config) { c.AllowedDomains = []string{"*"} }, func(c *Config) { c.AllowedDomains = []string{"127.0.0.1"} },
 		func(c *Config) { c.AllowedDomains = []string{"api.example:80"} }, func(c *Config) { c.AllowedDomains = []string{"api.local"} },
 		func(c *Config) { c.AllowedDomains = []string{"api..example"} }, func(c *Config) { c.AllowedDomains = []string{"api.example/"} },
+		func(c *Config) { c.PrivatePaths = []string{"relative"} },
 	} {
 		bad := c
 		change(&bad)
@@ -48,7 +49,7 @@ func TestNativeConfigurationRejectsWeakOrAmbiguousPolicy(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if (Config{Mode: "off", Root: "/ignored"}).Validate() == nil {
+	if (Config{Mode: "off", Root: "/ignored"}).Validate() == nil || (Config{Mode: "off", PrivatePaths: []string{"/ignored"}}).Validate() == nil {
 		t.Fatal("ignored isolation options")
 	}
 }
@@ -75,6 +76,65 @@ func TestPrivateSessionStateRejectsSymlinksAndSharedPermissions(t *testing.T) {
 	}
 }
 
+func TestTheNextOrderWorksWhateverACommandDidToThePermissions(t *testing.T) {
+	for _, mode := range []os.FileMode{0, 0o500, 0o644, 0o755, 0o777} {
+		t.Run(mode.String(), func(t *testing.T) {
+			c := configForTest(t)
+			c.Limits = Limits{MaxDiskBytes: megabyte}
+			var directories []string
+			for order := range 2 {
+				session, err := OpenClient(t.Context(), c, "permissions")
+				if err != nil {
+					t.Fatalf("order %d was refused: %v", order+1, err)
+				}
+				directories = []string{session.Workspace(), session.ToolHome()}
+				_, guard, err := session.Guard(t.Context())
+				if err != nil {
+					t.Fatalf("order %d was refused: %v", order+1, err)
+				}
+				guard.Stop()
+				for _, directory := range directories {
+					info, err := os.Lstat(directory)
+					if err != nil || info.Mode().Perm() != 0o700 {
+						t.Fatalf("order %d got %v %v", order+1, info, err)
+					}
+					note := filepath.Join(directory, "note")
+					if raw, err := os.ReadFile(note); order == 1 && (err != nil || string(raw) != "kept") {
+						t.Fatalf("the files of the conversation are gone: %q %v", raw, err)
+					}
+					if err := errors.Join(os.WriteFile(note, []byte("kept"), 0o600), os.Chmod(directory, mode)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := session.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, directory := range directories {
+				_ = os.Chmod(directory, 0o700)
+			}
+		})
+	}
+}
+
+func TestASwappedSessionDirectoryIsRefused(t *testing.T) {
+	c, outside := configForTest(t), t.TempDir()
+	session, err := OpenClient(t.Context(), c, "swapped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := session.Workspace()
+	if err := errors.Join(session.Close(), os.Chmod(outside, 0o755), os.Remove(workspace), os.Symlink(outside, workspace)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenClient(t.Context(), c, "swapped"); err == nil {
+		t.Fatal("a link was accepted as the workspace")
+	}
+	if info, err := os.Lstat(outside); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("the target of the link was changed: %v %v", info, err)
+	}
+}
+
 func TestNativeRuntimeCannotSilentlyFallback(t *testing.T) {
 	c := configForTest(t)
 	c.RuntimeBin = filepath.Join(t.TempDir(), "missing-srt")
@@ -92,7 +152,7 @@ func TestNativeRuntimeCannotSilentlyFallback(t *testing.T) {
 }
 
 func TestNativeSandboxEnvironmentRejectsLoaderAndParentProxyChannels(t *testing.T) {
-	s := &Session{data: "/session/data", temp: "/session/temp"}
+	s := &Session{data: "/session/data", temporary: openedDirectory{path: "/session/temp"}}
 	env := s.Environment([]string{"PATH=/usr/bin:/bin", "CODEX_API_KEY=synthetic-key", "HOME=/personal", "NODE_OPTIONS=--require /private/loader", "LD_PRELOAD=/private/loader", "HTTP_PROXY=http://localhost:1234", "HTTPS_PROXY=http://localhost:1234", "ALL_PROXY=socks5://localhost:1234", "SSH_AUTH_SOCK=/private/socket", "OPENLINKER_AGENT_TOKEN=synthetic-token"})
 	joined := strings.Join(env, "\n")
 	for _, forbidden := range []string{"/personal", "/private", "NODE_OPTIONS", "LD_PRELOAD", "PROXY=", "SSH_AUTH_SOCK", "OPENLINKER_AGENT_TOKEN"} {
@@ -100,7 +160,7 @@ func TestNativeSandboxEnvironmentRejectsLoaderAndParentProxyChannels(t *testing.
 			t.Fatalf("unsafe wrapper environment %s", forbidden)
 		}
 	}
-	for _, required := range []string{"PATH=/usr/bin:/bin", "CODEX_API_KEY=synthetic-key", "HOME=/session/data/home", "TMPDIR=/session/temp"} {
+	for _, required := range []string{"PATH=/usr/bin:/bin", "CODEX_API_KEY=synthetic-key", "HOME=/session/data/home", "TMPDIR=" + s.Temp()} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("lost required environment %s", required)
 		}

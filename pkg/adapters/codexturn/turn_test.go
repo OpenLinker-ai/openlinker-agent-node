@@ -1,6 +1,7 @@
 package codexturn
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +114,28 @@ func TestNativeFactoryCleanupFollowsProcessShutdown(t *testing.T) {
 	}
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Fatal("temporary native home survived cleanup", err)
+	}
+}
+
+func TestCodexIsAskedToKeepTheOutputOfItsCommands(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "codex")
+	providertest.WriteCodexRPCFixture(t, bin, "ephemeral")
+	if _, _, err := Run(t.Context(), Config{Prompt: "fixture", Prepare: func(ctx context.Context) (PreparedCommand, error) {
+		return PreparedCommand{Command: exec.CommandContext(ctx, bin), Workspace: dir}, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	requests, err := os.ReadFile(bin + ".trace.requests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked codexrpc.InitializeParams
+	if err := json.NewDecoder(bytes.NewReader(requests)).Decode(&asked); err != nil || asked.Capabilities == nil {
+		t.Fatalf("%v: %s", err, requests)
+	}
+	if !slices.Contains(asked.Capabilities.OptOutNotificationMethods, "item/commandExecution/outputDelta") {
+		t.Errorf("Codex sends the output of a command piece by piece, only %q is left out", asked.Capabilities.OptOutNotificationMethods)
 	}
 }
 

@@ -12,18 +12,14 @@ import (
 )
 
 func TestAdapterModeCompatibilityBoundary(t *testing.T) {
-	supported := []string{"http", "openclaw", "command", "a2a", "codex", "claude"}
+	supported := []string{"http", "openclaw", "command", "a2a", "codex", "claude", "acp"}
 	explicitlyRejected := map[string]string{
-		"module": "module adapter is not supported by the Go agent node; use http, command, openclaw, a2a, codex, or claude",
+		"module": "module adapter is not supported by the Go agent node; use http, command, openclaw, a2a, codex, claude, or acp",
 	}
 
 	// Isolation defaults are covered separately; this checks only mode dispatch.
-	get := func(k string) string {
-		if k == "OPENLINKER_AGENT_NODE_SESSION_ISOLATION" {
-			return "off"
-		}
-		return ""
-	}
+	settings := map[string]string{"OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", acpAgentSetting: "gemini"}
+	get := func(k string) string { return settings[k] }
 	for _, mode := range supported {
 		t.Run("supported/"+mode, func(t *testing.T) {
 			adapter, err := adapterFromEnv(get, mode)

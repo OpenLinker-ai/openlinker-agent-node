@@ -2,24 +2,26 @@ package sessionsandbox
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/appfiles"
-	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 )
 
 type Session struct {
-	config                                  Config
-	control, data, policy, runtimeBin, temp string
-	lock                                    *appfiles.Lock
+	config Config
+	ownedSession
+	data, policy, runtimeBin string
+	temporary                openedDirectory
 }
+
+const runnerName = "runner.mjs"
 
 //go:embed runner.mjs
 var runnerSource []byte
@@ -76,93 +78,74 @@ func openSession(ctx context.Context, c Config, scope string, outer bool) (_ *Se
 		if err != nil {
 			return nil, fmt.Errorf("invalid SESSION_TEMP_ROOT: %w", err)
 		}
-		// Reserve room for olns-<random>/claude-socks-<random>.sock under
+		// Reserve room for olns-<random>/t/claude-socks-<random>.sock under
 		// the platform's short AF_UNIX path limit. Count bytes, not runes.
 		if len(tempRoot) > 40 {
 			return nil, errors.New("resolved SESSION_TEMP_ROOT must be at most 40 bytes for sandbox sockets")
 		}
 		c.TempRoot = tempRoot
 	}
-	control, err := privateDirectory(root, Scope(c.Namespace, scope))
+	owned, err := lockSession(ctx, root, Scope(c.Namespace, scope))
 	if err != nil {
 		return nil, err
 	}
-	lock, err := appfiles.AcquireLock(filepath.Join(control, "session.lock"))
-	if err != nil {
-		return nil, errors.New("native session is busy or its ownership lock is unsafe")
-	}
+	policy := "policy-" + rand.Text() + ".json"
 	defer func() {
 		if err != nil {
-			_ = lock.Release()
+			_ = owned.directory.Remove(policy)
+			_ = owned.release()
 		}
 	}()
-	data, err := privateDirectory(control, "data")
-	if err != nil {
+	if err := owned.recordUse(c); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"workspace", "home", "codex", "claude", "tmp"} {
-		if _, err := privateDirectory(data, name); err != nil {
+	if err := owned.prepareDirectories(); err != nil {
+		return nil, owned.settled(err)
+	}
+	if !outer {
+		if _, err := owned.stopProcesses(); err != nil {
 			return nil, err
 		}
 	}
 	// Each invocation gets an immutable policy outside the client's readable
 	// tree. A different session cannot change it through an allowed workspace.
-	policy, err := os.CreateTemp(control, "policy-*.json")
-	if err != nil {
-		return nil, errors.New("cannot prepare sandbox policy")
+	if err := owned.create(policy); err != nil {
+		return nil, owned.failed("cannot prepare sandbox policy")
 	}
-	_ = policy.Close()
 	if outer {
-		if err := appfiles.WritePrivateFile(filepath.Join(control, "runner.mjs"), runnerSource); err != nil {
-			_ = os.Remove(policy.Name())
-			return nil, errors.New("cannot prepare native sandbox runner")
+		if err := owned.write(runnerName, runnerSource); err != nil {
+			return nil, owned.failed("cannot prepare native sandbox runner")
 		}
 	}
 	// AF_UNIX socket paths are limited to about 100 bytes. Persistent roots
 	// can be much longer, so each invocation gets a short, private temp root.
-	temp, err := os.MkdirTemp(tempRoot, "olns-")
+	temporary, err := newTemporaryDirectory(tempRoot)
 	if err != nil {
-		_ = os.Remove(policy.Name())
 		return nil, errors.New("cannot create private sandbox temporary directory")
 	}
-	createdTemp := temp
-	temp, err = filepath.EvalSymlinks(temp)
-	if err != nil {
-		_ = os.Remove(policy.Name())
-		_ = os.RemoveAll(createdTemp)
-		return nil, errors.New("cannot resolve sandbox temporary directory")
-	}
-	return &Session{config: c, control: control, data: data, policy: policy.Name(), runtimeBin: bin, temp: temp, lock: lock}, nil
+	return &Session{config: c, ownedSession: owned, data: owned.path(dataName), policy: owned.path(policy), runtimeBin: bin, temporary: temporary}, nil
 }
 
-func (s *Session) Workspace() string  { return filepath.Join(s.data, "workspace") }
+func (s *Session) Workspace() string  { return workspacePath(s.data) }
 func (s *Session) Store() string      { return filepath.Join(s.control, "native-session.json") }
 func (s *Session) ToolHome() string   { return filepath.Join(s.data, "home") }
-func (s *Session) Temp() string       { return s.temp }
+func (s *Session) Temp() string       { return filepath.Join(s.temporary.path, temporaryName) }
 func (s *Session) PolicyPath() string { return s.policy }
 func (s *Session) Close() error {
 	if s == nil || s.lock == nil {
 		return nil
 	}
-	err := os.Remove(s.policy)
-	if errors.Is(err, os.ErrNotExist) {
+	err := s.directory.Remove(filepath.Base(s.policy))
+	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
-	err = errors.Join(err, os.RemoveAll(s.temp), s.lock.Release())
+	err = errors.Join(err, s.recordUse(s.config), s.removeTemporaryFiles(), s.release())
 	s.lock = nil
 	return err
 }
 
-func privateDirectory(parent, name string) (string, error) {
-	p := filepath.Join(parent, name)
-	if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", errors.New("cannot create private session directory")
-	}
-	i, err := os.Lstat(p)
-	if err != nil || !i.IsDir() || i.Mode()&os.ModeSymlink != 0 || i.Mode().Perm()&0o077 != 0 || !providersession.OwnedByCurrentUser(i) {
-		return "", errors.New("session directory must be owner-only, owned by Node and not a symlink")
-	}
-	return p, nil
+func (s *Session) removeTemporaryFiles() error {
+	return errors.Join(s.temporary.remove(""), s.temporary.root.Close())
 }
 
 func privateRoot(p string) (string, error) {
@@ -253,8 +236,8 @@ func (s *Session) Environment(values []string) []string {
 	}
 	for key, value := range map[string]string{
 		"HOME": filepath.Join(s.data, "home"), "CODEX_HOME": filepath.Join(s.data, "codex"),
-		"CLAUDE_CONFIG_DIR": filepath.Join(s.data, "claude"), "TMPDIR": s.temp,
-		"TMP": s.temp, "TEMP": s.temp,
+		"CLAUDE_CONFIG_DIR": filepath.Join(s.data, "claude"), "TMPDIR": s.Temp(),
+		"TMP": s.Temp(), "TEMP": s.Temp(),
 		"XDG_CONFIG_HOME": filepath.Join(s.data, "home/.config"), "XDG_CACHE_HOME": filepath.Join(s.data, "home/.cache"),
 		"XDG_DATA_HOME": filepath.Join(s.data, "home/.local/share"), "LANG": "C", "LC_ALL": "C",
 	} {

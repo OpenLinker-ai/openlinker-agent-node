@@ -2,6 +2,8 @@ package adapters
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providersession"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -22,6 +25,25 @@ const (
 	claudeFixtureModelResult  = `{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"API Error: model not found","session_id":"fixture-session"}`
 	claudeFixtureSuccessFinal = `{"type":"result","subtype":"success","result":"fixture answer","session_id":"fixture-session"}`
 )
+
+const claudeFixtureUnfinished = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"unfinished text"}]},"session_id":"fixture-session"}`
+
+func claudeErrorMessage(kind, text string) string {
+	event := map[string]any{
+		"type": "assistant", "session_id": "fixture-session",
+		"message": map[string]any{"model": "<synthetic>", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}},
+	}
+	if kind != "" {
+		event["error"], event["is_api_error_message"] = kind, true
+	}
+	raw, _ := json.Marshal(event)
+	return string(raw)
+}
+
+func claudeFailure(kind, text string) string {
+	result, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "is_error": true, "result": text, "session_id": "fixture-session"})
+	return claudeFixtureLines(claudeFixtureInit, claudeFixtureUnfinished, claudeErrorMessage(kind, text), string(result)) + "exit 1\n"
+}
 
 type claudeAuthOutcome struct {
 	result  openlinker.RuntimeResult
@@ -208,11 +230,70 @@ func TestClaudeOtherErrorResultsKeepProviderText(t *testing.T) {
 	}
 }
 
+func TestClaudeFailuresAreNamedAfterTheirLastCause(t *testing.T) {
+	shortenClaudeWaits(t, time.Minute)
+	recovered := claudeFixtureLines(claudeFixtureInit, claudeErrorMessage("rate_limit", "slow down"), claudeErrorMessage("", "still working"))
+	for _, scenario := range []struct{ name, body, code, mentions string }{
+		{"rate limit", claudeFailure("rate_limit", "API Error: Request rejected (429)"), "PROVIDER_USAGE_LIMITED", "Claude reported: API Error: Request rejected (429)"},
+		{"no credit", claudeFailure("billing_error", "Credit balance is too low"), "PROVIDER_USAGE_LIMITED", "Credit balance is too low"},
+		{"service failure", claudeFailure("server_error", "API Error: 503"), "PROVIDER_UNREACHABLE", "API Error: 503"},
+		{"overloaded", claudeFailure("overloaded", "Overloaded"), "PROVIDER_UNREACHABLE", "Overloaded"},
+		{"answer too long", claudeFailure("max_output_tokens", "the answer is too long"), "PROVIDER_INCOMPLETE", "maximum length"},
+		{"organization not allowed", claudeFailure("oauth_org_not_allowed", "not allowed"), "PROVIDER_AUTH_FAILED", "not allowed"},
+		{"account on hold", claudeFailure("account_on_hold", "on hold"), "PROVIDER_AUTH_FAILED", "on hold"},
+		{"rejected input", claudeFailure("invalid_request", "API Error: 400"), "", "API Error: 400"},
+		{"unknown model", claudeFailure("model_not_found", "no such model"), "", "no such model"},
+		{"another cause after a limit", recovered + claudeFixtureLines(claudeFixtureModelResult) + "exit 1\n", "", "model not found"},
+		{"success after a limit", recovered + claudeFixtureLines(claudeFixtureSuccessFinal), "success", ""},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			outcome := runClaudeFailureFixture(t, "standard", scenario.body, nil)
+			switch scenario.code {
+			case "success":
+				if outcome.err != nil || outcome.result.Status != "success" {
+					t.Fatalf("%v %+v", outcome.err, outcome.result.Error)
+				}
+			case "":
+				if outcome.err == nil || !strings.HasPrefix(outcome.err.Error(), "Claude failed: ") || !strings.Contains(outcome.err.Error(), scenario.mentions) {
+					t.Fatalf("%v %+v", outcome.err, outcome.result.Error)
+				}
+			default:
+				requireClaudeFailedFast(t, outcome, scenario.code, scenario.mentions)
+			}
+		})
+	}
+}
+
+func TestClaudeCanceledInTheMiddleOfAMessageIsCanceled(t *testing.T) {
+	bin, calls := claudeFailureFixture(t, claudeFixtureLines(claudeFixtureInit)+"printf '%s' '{\"type\":\"assistant\",'\nsleep 30\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		result, err := (ClaudeProvider{Config: ProviderConfig{Bin: bin, Workspace: t.TempDir()}}).Run(ctx, RunContext{Input: "task"})
+		if err == nil && result.Error != nil {
+			err = reportedFailure(*result.Error)
+		}
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if raw, _ := os.ReadFile(calls); len(raw) > 0 {
+			break
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a canceled order was reported as %v", err)
+	}
+}
+
 func TestClaudeAuthFailureKeepsSavedSessionMapping(t *testing.T) {
 	shortenClaudeWaits(t, time.Minute)
 	claudeFailureModes(t, func(t *testing.T, mode string) {
 		const saved = "33333333-3333-4333-8333-333333333333"
-		var store, workspace, namespace, key, clientMode string
+		var store providersession.File
+		var workspace, namespace, key, clientMode string
 		outcome := runClaudeFailureFixture(t, mode, claudeFixtureLines(claudeFixtureInit, claudeFixtureAuthMessage, claudeFixtureAuthResult)+"exit 1\n", func(config *ProviderConfig, run RunContext) {
 			prepared, closeSession, err := prepareIsolatedSession(context.Background(), *config, run)
 			if err != nil {
@@ -220,7 +301,7 @@ func TestClaudeAuthFailureKeepsSavedSessionMapping(t *testing.T) {
 			}
 			namespace, key = providerSessionScope("claude", prepared, run)
 			workspace = prepared.Workspace
-			store = sessionStorePath(prepared.SessionStore, "claude", workspace)
+			store = providersession.File{Path: sessionStorePath(prepared.SessionStore, "claude", workspace)}
 			clientMode = providerSessionClientMode(prepared)
 			if err := saveSessionForClientMode(store, namespace, workspace, key, saved, clientMode, 1); err != nil {
 				t.Fatal(err)
@@ -233,8 +314,8 @@ func TestClaudeAuthFailureKeepsSavedSessionMapping(t *testing.T) {
 		if !strings.Contains(outcome.calls, "--resume "+saved) {
 			t.Fatalf("saved session was not resumed: %q", outcome.calls)
 		}
-		if id, _, _ := loadSessionForClientMode(store, namespace, workspace, key, clientMode); id != saved {
-			t.Fatalf("auth failure changed the saved session mapping: %q", id)
+		if kept, _, err := loadSessionForClientMode(store, namespace, workspace, key, clientMode); err != nil || kept.SessionID != saved {
+			t.Fatalf("auth failure changed the saved session mapping: %q %v", kept.SessionID, err)
 		}
 	})
 }

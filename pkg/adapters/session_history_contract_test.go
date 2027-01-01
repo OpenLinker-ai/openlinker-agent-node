@@ -14,17 +14,24 @@ func TestProductSessionHistoryKeepsExactIdentityAndFullMessageHash(t *testing.T)
 		Payload: map[string]any{"b": true, "a": "value"}, CreatedAt: "2026-09-10T00:00:00Z"}
 	corrected := first
 	corrected.Content = "corrected query"
-	path := filepath.Join(t.TempDir(), "sessions.json")
+	stored := providersession.File{Path: filepath.Join(t.TempDir(), "sessions.json")}
 	providertest.SessionHistory(t, first, corrected,
 		func(message ConversationMessage) string { return providersession.HistoryKey(message) },
 		func(id string, history []ConversationMessage) error {
-			return saveSessionForClientMode(path, "claude", "workspace", "same-key", id, "standard", 3,
+			return saveSessionForClientMode(stored, "claude", "workspace", "same-key", id, "standard", 3,
 				RunContext{Conversation: &ConversationContext{HistoryBeforeCurrent: history}})
 		},
 		func(id string, history []ConversationMessage) []ConversationMessage {
 			conversation := &ConversationContext{ID: "conversation", HistoryBeforeCurrent: history}
 			run := RunContext{Conversation: conversation}
-			filtered := runWithSessionHistory(run, path, "claude", "workspace", "same-key", id)
+			remembered, _, err := loadSessionForClientMode(stored, "claude", "workspace", "same-key", "standard")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if remembered.SessionID != id {
+				remembered = providersession.Record{SessionID: id}
+			}
+			filtered := runWithSessionHistory(run, remembered)
 			if len(conversation.HistoryBeforeCurrent) != len(history) || filtered.Conversation.ID != conversation.ID {
 				t.Fatal("history binding mutated source or lost conversation metadata")
 			}

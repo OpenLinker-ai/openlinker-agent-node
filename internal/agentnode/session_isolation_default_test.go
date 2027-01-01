@@ -13,7 +13,11 @@ func defaultIsolationEnv(t *testing.T, provider string) Env {
 	if os.Geteuid() == 0 || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("native isolation requires non-root macOS/Linux")
 	}
-	return Env{"OPENLINKER_URL": "https://core.example/", "OPENLINKER_AGENT_NODE_ADAPTER": provider, "HOME": t.TempDir()}
+	env := Env{"OPENLINKER_URL": "https://core.example/", "OPENLINKER_AGENT_NODE_ADAPTER": provider, "HOME": t.TempDir()}
+	if provider == "acp" {
+		env["OPENLINKER_AGENT_NODE_ACP_AGENT"] = "gemini"
+	}
+	return env
 }
 
 func loadedIsolation(t *testing.T, env Env) (config struct {
@@ -39,7 +43,7 @@ func loadedIsolation(t *testing.T, env Env) (config struct {
 }
 
 func TestLocalClientsDefaultToNativeIsolation(t *testing.T) {
-	for _, provider := range []string{"codex", "claude"} {
+	for _, provider := range []string{"codex", "claude", "acp"} {
 		env := defaultIsolationEnv(t, provider)
 		got := loadedIsolation(t, env)
 		want := filepath.Join(env["HOME"], ".local", "state", "openlinker-agent-node-sessions")
@@ -64,7 +68,7 @@ func TestLocalClientsDefaultToNativeIsolation(t *testing.T) {
 }
 
 func TestDefaultNativeIsolationRejectsIgnoredSettingsWithOptOutHint(t *testing.T) {
-	for _, provider := range []string{"codex", "claude"} {
+	for _, provider := range []string{"codex", "claude", "acp"} {
 		prefix := "OPENLINKER_AGENT_NODE_" + strings.ToUpper(provider) + "_"
 		for name, change := range map[string]func(Env){
 			"workspace": func(e Env) { e[prefix+"WORKSPACE"] = "/synthetic/project" },

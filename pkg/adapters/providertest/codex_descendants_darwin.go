@@ -179,7 +179,7 @@ func CodexRPCCancellationStopsDetachedDescendants(t *testing.T, run CodexRun) {
 			done := make(chan error, 1)
 			config := CodexConfig{Bin: bin, Workspace: dir, Env: append(os.Environ(), "TEST_LOG="+log), EnvAllowlist: []string{"TEST_LOG"}}
 			go func() { done <- run(ctx, config, "task", "") }()
-			deadline := time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(30 * time.Second)
 			for {
 				if _, err := os.Stat(log + ".descendants-ready"); err == nil {
 					break

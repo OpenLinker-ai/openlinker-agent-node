@@ -95,7 +95,7 @@ func Check(ctx context.Context, config Config) (string, error) {
 	version := providerVersionPattern.FindStringSubmatch(raw)
 	if version == nil || (provider == "codex" && !strings.HasPrefix(raw, "codex-cli ")) ||
 		(provider == "claude" && !strings.HasSuffix(raw, " (Claude Code)")) ||
-		!versionAtLeast(version[1]+"."+version[2]+"."+version[3]+version[4], minimum) {
+		!AtLeast(version[1]+"."+version[2]+"."+version[3]+version[4], minimum) {
 		return "", fmt.Errorf("%s CLI requires a stable version >= %s; installed version is unsupported or unrecognized", provider, minimum)
 	}
 	if provider == "codex" {
@@ -126,7 +126,7 @@ func Check(ctx context.Context, config Config) (string, error) {
 	return version[1] + "." + version[2] + "." + version[3] + version[4], nil
 }
 
-func versionAtLeast(version, minimum string) bool {
+func AtLeast(version, minimum string) bool {
 	// Reject prerelease builds; a higher major/minor must still be stable.
 	version, _, _ = strings.Cut(version, "+")
 	if strings.Contains(version, "-") {

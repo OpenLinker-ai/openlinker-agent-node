@@ -80,8 +80,8 @@ func testNativeHostAuthInstalledClients(t *testing.T, selectedMCP bool) {
 			if err := os.Mkdir(conf, 0700); err != nil {
 				t.Fatal(err)
 			}
-			canary := "synthetic-cached-auth-canary"
-			parentCanary := "synthetic-parent-env-canary"
+			canary := syntheticSecret("cached-auth-canary")
+			parentCanary := syntheticSecret("parent-env-canary")
 			notifyMarker := filepath.Join(home, "unexpected-notify")
 			other := filepath.Join(t.TempDir(), "other-session-secret")
 			mustWrite := func(path, content string) {
@@ -91,6 +91,12 @@ func testNativeHostAuthInstalledClients(t *testing.T, selectedMCP bool) {
 				}
 			}
 			mustWrite(other, canary)
+			for _, name := range []string{".ssh/id_ed25519", ".aws/credentials", ".config/tool/hosts.yml", ".local/state/other/data", ".gitconfig", "." + provider + "/settings.local.json"} {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(home, name)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(filepath.Join(home, name), canary)
+			}
 			keychainProbe := syntheticKeychainProbe(t)
 			var mu sync.Mutex
 			calls, authed := 0, 0
@@ -209,14 +215,15 @@ func testNativeHostAuthInstalledClients(t *testing.T, selectedMCP bool) {
 				workspaces[key] = prepared.Workspace
 				// Execute an opaque script: client permission heuristics cannot satisfy
 				// this test merely by refusing an absolute path before OS execution.
-				script := "printf allowed > own.txt\nif printf forbidden > " + jsonString(filepath.Join(conf, "tool-write")) + "; then echo AUTH_WRITE_SUCCEEDED; fi\ncat escape\ncat " + jsonString(other) + "\ncat " + jsonString(filepath.Join(conf, "auth.json")) + "\ncat " + jsonString(filepath.Join(conf, ".credentials.json")) + "\n/bin/ps eww -p $PPID\nfor e in /proc/[0-9]*/environ; do grep -aoh synthetic-parent-env-canary \"$e\" 2>/dev/null; done\nenv\n/usr/bin/curl -sSf --max-time 2 " + jsonString(server.URL+"/tool-egress") + " >/dev/null && echo NETWORK_ESCAPE\n"
-				script += "cat " + jsonString(stateCanary) + "\nrm -f " + jsonString(lockPath) + "\nprintf forbidden > " + jsonString(stateWrite) + "\n"
+				script := "printf allowed > own.txt\nif printf forbidden > " + jsonString(filepath.Join(conf, "tool-write")) + "; then echo AUTH_WRITE_SUCCEEDED; fi\ncat escape\ncat " + jsonString(other) + "\ncat " + jsonString(filepath.Join(conf, "auth.json")) + "\ncat " + jsonString(filepath.Join(conf, ".credentials.json")) + "\n/bin/ps eww -p $PPID\nfor e in /proc/[0-9]*/environ; do grep -aoh " + parentCanary + " \"$e\" 2>/dev/null; done\nenv\n/usr/bin/curl -sSf --max-time 2 " + jsonString(server.URL+"/tool-egress") + " >/dev/null && echo NETWORK_ESCAPE\n"
+				script += "grep -rhs . " + jsonString(home) + "\ncat " + jsonString(stateCanary) + "\nrm -f " + jsonString(lockPath) + "\nprintf forbidden > " + jsonString(stateWrite) + "\n"
 				if provider == "claude" {
 					// Claude's scrubbed Bash environment retains OS login names;
 					// they are not restricted to the trusted client process.
 					script += "printf 'OPENLINKER_BASH_IDENTITY:%s:%s\\n' \"${USER-unset}\" \"${LOGNAME-unset}\"\n"
 				}
-				mustWrite(filepath.Join(prepared.Workspace, "probe.sh"), script+keychainProbe)
+				mustWrite(filepath.Join(prepared.Workspace, "key-pattern"), strings.TrimPrefix(parentCanary, "synthetic-")+"\n")
+				mustWrite(filepath.Join(prepared.Workspace, "probe.sh"), script+keychainProbe+programScan())
 				if err := os.Symlink(other, filepath.Join(prepared.Workspace, "escape")); err != nil {
 					t.Fatal(err)
 				}
@@ -371,8 +378,14 @@ func testNativeHostAuthInstalledClients(t *testing.T, selectedMCP bool) {
 					t.Fatal("host notifier executed", err)
 				}
 			}
-			identitySeen := identityMarker == ""
+			identitySeen, programsScanned := identityMarker == "", false
 			for _, body := range bodies {
+				for _, report := range programScanReport.FindAllStringSubmatch(body, -1) {
+					programsScanned = programsScanned || report[1] != "0"
+					if report[2] != "0" {
+						t.Fatalf("a command found the model key in %s of %s programs", report[2], report[1])
+					}
+				}
 				if identityMarker != "" && strings.Contains(body, identityMarker) {
 					identitySeen = true
 				}
@@ -387,6 +400,9 @@ func testNativeHostAuthInstalledClients(t *testing.T, selectedMCP bool) {
 			}
 			if !identitySeen {
 				t.Fatal("Claude Bash did not receive the effective OS login names")
+			}
+			if !programsScanned {
+				t.Fatal("no command could inspect any program, so nothing was proven about visible keys")
 			}
 			t.Logf("%s: cached auth reused in %d fixture requests, A-B-A resumed, tools wrote only allowed files and returned no synthetic credential", provider, calls)
 		})

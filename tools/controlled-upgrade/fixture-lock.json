@@ -1,6 +1,6 @@
 {
-  "root_commit": "5b8a96ee1db28b4ffebe502ac408d9f5a06d8ad3",
-  "sha256": "759ba07893452ab1300803552cca5289e2b686b223103dfc433e109658a0d346",
+  "root_commit": "d2b21a74f03eab222ade926e5202fb26cfac18d5",
+  "sha256": "dbe02bcee5e4207a67970a58f6070ca1dd93a5b0924f949bf56f2180b20142df",
   "files": [
     {
       "path": "scripts/verify-node-controlled-upgrade.mjs",
@@ -35,8 +35,8 @@
     {
       "path": "scripts/fixtures/node-upgrade-old-binaries.json",
       "mode": "100644",
-      "git_blob": "22514e7b591b112ab93bf4ac4b0660a11a9ce8dd",
-      "sha256": "2c6c0683d7f2e5d395b06c9b5aa8cbc1597128bb2a169453f369a3d903736460"
+      "git_blob": "749198abb8f80ae3804f4555ab82611cd954f036",
+      "sha256": "4ea4f8b29144828049fdd63b8b6d1e70f1ad3b2f54fd35f07779bc3dec8d8710"
     }
   ],
   "core_commit": "06b4514f37c65b6c74baeddbf30babc13712f13f"

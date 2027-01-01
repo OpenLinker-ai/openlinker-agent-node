@@ -10,7 +10,8 @@ Runtime 接收任务，再启动或调用后端，最后把答案传回 OpenLink
 - 本地 HTTP 服务；
 - 管理员指定的命令；
 - A2A JSON-RPC Agent；
-- 非交互运行的 Codex / Claude Code 进程，使用本仓库的原生桥接适配器。
+- 非交互运行的 Codex / Claude Code 进程，使用本仓库的原生桥接适配器；
+- Gemini CLI，或其他支持 Agent Client Protocol（ACP）的 Agent。
 
 Agent Node 是可独立部署的已有后端桥接器，不是所有 Agent 的必经中转。新写的 Go、TypeScript 或 Python Agent 如果能直接
 使用 OpenLinker SDK Runtime Worker，就不需要 Agent Node。拥有稳定公网 HTTPS 地址的
@@ -24,7 +25,7 @@ Agent 和远程 MCP 服务也不需要它。
 4. OpenLinker 取消任务时，command 和原生 Provider 适配器会停止自己拉起的整个进程树。
 
 长期 Agent Token 只留在 Agent Node 内。后端需要调用其他 Agent 时，拿到的是只对当前
-任务有效的本地 helper（HTTP / command），或 Attempt 范围内的 MCP 委派工具（原生 Codex / Claude）。
+任务有效的本地 helper（HTTP / command），或 Attempt 范围内的 MCP 委派工具（Codex、Claude 和 ACP Agent）。
 
 ## 技术边界
 
@@ -49,7 +50,7 @@ Agent Node 只连接 Core Runtime 契约，不调用 Hosted 的服务商品、�
 flowchart LR
   Core["OpenLinker Core"] <-->|"Runtime protocol"| SDK["openlinker-go RuntimeWorker"]
   SDK --> Handler["Agent Node Adapter"]
-  Handler -->|"HTTP、command、A2A、Codex 或 Claude"| Backend["私有 Agent backend"]
+  Handler -->|"HTTP、command、A2A、Codex、Claude 或 ACP"| Backend["私有 Agent backend"]
   Backend -->|"run-scoped helper"| Handler
   SDK --- Store["SDK FileRuntimeStore"]
   A2AClient["旧 A2A 客户端"] --> Compat["AgentNode Card/鉴权/限制"]
@@ -143,6 +144,35 @@ SDK 加密 spool 的上限是 512 MiB 和 10,000 条记录。使用量达到 80%
 记录损坏、认证失败、key 丢失或容量耗尽都会 fail closed；未 ACK Result 不会因 TTL
 自动删除。
 
+## 作为后台服务运行
+
+在 macOS 和 Linux 上，Node 可以把自己装成当前用户的后台服务：登录时启动，崩溃后自动重启。
+
+```bash
+openlinker-agent-node service install --name claude-review --env-file ./claude-review.env
+openlinker-agent-node service status --name claude-review
+openlinker-agent-node service restart --name claude-review
+openlinker-agent-node service uninstall --name claude-review
+```
+
+环境文件里写的就是前台启动时用的那些环境变量，每行一个 `NAME=value`，不加引号；
+`OPENLINKER_AGENT_NODE_DATA_DIR` 必须是绝对路径。`install` 用与 `--check-config` 相同的
+校验检查它，复制成私有的 `service.env`（权限 `0600`，里面可能有 Agent Token），启动服务，
+并等到 Node 拿到数据目录的锁、连上平台。Node 退出或者始终没拿到锁时，安装失败并回滚；
+已拿到锁但平台暂时连不上时，安装成功并给出提示。数据目录正被另一个已装的服务或前台
+Node 使用时会被拒绝。
+
+`uninstall` 保留 `service.env`，任何情况下都不碰数据目录；加 `--purge-env` 才删除
+`service.env`。装成服务不改变 Node 的身份、凭据、登记的特性和持久路径，也不会升级程序。
+服务只得到一小组固定的基础环境变量加上 `service.env`，终端和服务管理器里的其他变量都不会带进去，
+所以 Provider 的 key、配置目录和代理都要写进环境文件。
+后台环境的 `PATH` 与终端不同：Provider 请写绝对路径，或者在环境文件里设置 `PATH`。
+Linux 上要在退出登录后继续运行，需要开启 linger（`loginctl enable-linger "$USER"`）。
+Windows 不支持。
+
+文件位置、安装规则、`status` 的字段和验收方法见
+[把 Agent Node 装成后台服务](docs/background-service.zh-CN.md)。
+
 ## 必需的 Agent Node 配置
 
 启动时，Go SDK Worker 会读取
@@ -157,6 +187,7 @@ SDK 加密 spool 的上限是 512 MiB 和 10,000 条记录。使用量达到 80%
 | `OPENLINKER_NODE_ID` | 可选的已有 Runtime Node UUID；token-only 发现模式省略时会派生稳定、仅限该凭证的值 |
 | `OPENLINKER_AGENT_ID` | Agent UUID；token-only Runtime 必填 |
 | `OPENLINKER_AGENT_TOKEN` | 只保留在节点内的长效 Agent Token |
+| `OPENLINKER_AGENT_TOKEN_FILE` | 存放 Agent Token 的私有文件（权限 `0600`，不支持 Windows）；与上一项二选一 |
 | `OPENLINKER_AGENT_NODE_DATA_DIR` | 交给 SDK `FileRuntimeStore` 的目录 |
 | `OPENLINKER_AGENT_NODE_MTLS_CERT_FILE` | 仅发现要求 mTLS 时可选的外部 PKI 证书 |
 | `OPENLINKER_AGENT_NODE_MTLS_KEY_FILE` | 可选外部 PKI 私钥，必须完整配置 cert/key/CA 组 |
@@ -399,7 +430,7 @@ OPENLINKER_AGENT_NODE_CODEX_WEB_SEARCH=true
 补发且仅补发一轮，要求模型不再调用工具、直接基于已有结果给出最终答复。不在新线程中重跑任务，
 也不重放已完成的工具调用。这是提示约束而非工具开关：模型若仍调用工具，按同一策略执行并受
 同一 Run 超时约束。续接时发出 `provider_continuing` 状态；成功则 Run 输出带
-`codex_max_messages_continued: true`，否则 Run 照常以原 `max_messages` 错误失败。取消会
+`codex_max_messages_continued: true`，否则 Run 以 `PROVIDER_INCOMPLETE` 失败，错误文字仍是原来的 `max_messages` 说明。取消会
 中断续接轮。会话复用开关均适用；复用时保存同一线程。取值规则同下文布尔变量，其他值在启动前报错。
 
 取值忽略大小写与两端空白，接受 true/false、1/0、yes/no、on/off；未设置或空值为 true。
@@ -484,9 +515,27 @@ OPENLINKER_AGENT_NODE_CLAUDE_WEB_SEARCH=true
 `v0.1.57-rc.1` 二进制尚未读取此开关，单设环境变量不能修复旧版本。应使用包含本修复
 的发布物，并遵循上方版本变更的新身份登记流程，不得将新代码伪标成 rc.1。
 
+### `acp`
+
+接入 Gemini CLI，或其他支持 [Agent Client Protocol](https://agentclientprotocol.com) 的 Agent：
+
+```bash
+OPENLINKER_AGENT_NODE_ADAPTER=acp
+OPENLINKER_AGENT_NODE_ACP_AGENT=gemini
+OPENLINKER_AGENT_NODE_ACP_API_KEY_FILE=/srv/openlinker/private/gemini-key
+```
+
+整个 Agent 都在 Node 自己的沙箱里运行。它只拿到单个任务内有效的地址和密钥，真正的密钥
+留在 Node。接入其他 Agent 只需写一个小的 JSON 说明文件，不用写代码。配置项、文件格式和
+限制见[Agent 接入统一规范](docs/agent-adapter-standard.zh-CN.md)。
+
+### `codex` 与 `claude` 的共同说明
+
 两端均使用本仓库的 `pkg/adapters`，共同协议解析、私有会话存储和进程机制在公开叶子包内。
-SDK 固定为 `v0.2.0-rc8.0.20260914164420-63fc87d73406`。
+SDK 的固定版本见 [`go.mod`](go.mod)。
 启动前检查原生 CLI 版本及所需参数，当前验证基线是 Codex 0.153.0、Claude 2.1.259。
+开启原生隔离需要 Claude 2.1.323，在 macOS 上还需要 Codex 0.156.0，更旧的版本有
+[缺口](docs/native-session-isolation.zh-CN.md#配置)。
 Codex app-server 的完整轮次流程通过公开叶子
 [`codexturn`](pkg/adapters/codexturn/README.md) 共享；Node/Plugin 各自保留启动、工具和
 会话策略，共用取消与进程退出逻辑。
@@ -523,7 +572,7 @@ missing-session 回退清除失败调用的证据，重新建立会话不算 res
 默认以当前运行的 `openlinker-agent-node` 自身作为委派宿主，无需安装 OpenLinker CLI 或 Plugin。
 `OPENLINKER_AGENT_NODE_DELEGATION_PROXY_BIN` 仅用于显式覆盖宿主，选中的程序必须实现冻结的
 `openlinker.agent-host.v1` 协议。Node 实现 `plugin capabilities` 和
-`plugin delegation-proxy --host codex|claude`；这里的 `plugin` 是 v1 协议命令名，不是
+`plugin delegation-proxy --host codex|claude|acp`；这里的 `plugin` 是 v1 协议命令名，不是
 Plugin 依赖。Node 只声明 `delegation_proxy`，拒绝 Browser 命令。这两个子进程入口不读取
 Node 服务配置，也不启动 Worker。可用以下命令检查实际安装的二进制；旧发布物未必有此入口：
 
@@ -609,6 +658,9 @@ OPENLINKER_PUBLIC_A2A_TOKEN=optional-bearer-token
 - 收到 SIGTERM 或 SIGINT 时，Node 通过 SDK Worker 的 Stop 停止：在途 Run 享有 SDK 自身 10s
   宽限后才取消 adapter，随后关闭 SDK store。整个关闭过程上限为 15s；关闭仍在进行时再收到一次信号，
   会立即按同一超时路径退出。服务管理器应留出超过 15s 的时间（例如 `docker stop -t 20`）以便正常退出。
+  `service install` 写出的单元留了 25s。
+- `service install` 写出的 `service.env` 里可能有 Agent Token 和模型 API key。它的权限是 `0600`，
+  默认的 `uninstall` 会保留它。
 - 请在 SDK spool 达到 80% 前告警并释放容量或完成上传；不要手工删除 `.record`、journal、identity 或 key 文件。
 - 提 Issue 前删除凭证、私有 URL、客户 payload 和 adapter 日志。
 
@@ -632,7 +684,8 @@ Node 的 helper 请求解码及原生凭据文件读取使用该叶子；Plugin 
 ## 不依赖 Docker 的会话隔离
 
 启动前，在**与服务相同的环境**中执行 `openlinker-agent-node --check-config`。
-JSON 会显示构建版本、搜索/隔离/会话策略和容量，不输出凭据、地址、身份或本地路径。
+JSON 会显示构建版本、搜索/隔离/会话策略、容量，以及这个 Node 登记的能力 `runtime_features`，
+不输出凭据、地址、身份或本地路径。
 这一步只解析配置，不启动 Worker/客户端，不联网、登录或写入状态；
 `provider_preflight` 为 `not_run`，不能当作文件隔离或模型/搜索可用性的验收。
 正常启动也会在原有客户端/OS 预检之前记录同一份配置摘要。
@@ -642,7 +695,9 @@ JSON 会显示构建版本、搜索/隔离/会话策略和容量，不输出凭�
 避免已领取的 Run 排队等待主机认证锁并消耗超时。诊断不修改任何配置。
 `http_adapter_url_missing`、`command_adapter_command_missing`、`a2a_adapter_base_url_missing`
 表示所选 adapter 的目标变量未设置，每个 Run 都会失败；正常启动也会记录该警告，但仍照常启动。
-Codex/Claude 默认 `SESSION_ISOLATION=native`，会话目录默认
+`codex_programs_visible_on_macos` 表示在 macOS 上，Codex 执行的命令能读到同一账号下其他程序的环境变量，
+见[任务仍然能看到什么](docs/native-session-isolation.zh-CN.md#任务仍然能看到什么)。
+Codex、Claude 和 ACP Agent 默认 `SESSION_ISOLATION=native`，会话目录默认
 `$HOME/.local/state/openlinker-agent-node-sessions` 且不能在 git 工作树内；
 需要在既有工作区无隔离桥接客户端时，显式设置 `off`。
 截至 `v0.1.58-rc.3` 的旧二进制没有 `--check-config`。
@@ -651,12 +706,23 @@ Codex/Claude 默认 `SESSION_ISOLATION=native`，会话目录默认
 或 `null`）会被拒绝。普通模式需去掉这些 native 专用配置，或明确开启 native；
 不能把空网络列表误认为 off 模式下已经生效的禁网策略。
 
-**实验性，Codex/Claude 默认开启，仅供可信调用方，尚无会话级资源硬配额。** Node 复用主机 Codex/Claude
+已登记的 Node 如果版本或能力变了，平台会拒绝它。开关隔离会改变能力，见
+[隔离状态属于登记内容](docs/native-session-isolation.zh-CN.md#隔离状态属于登记内容)。
+
+**实验性，Codex、Claude 和 ACP Agent 默认开启，仅供可信调用方。** 每个任务对文件、磁盘、内存和进程数都有
+[限额](docs/native-session-isolation.zh-CN.md#资源限额)；30 天没有使用的会话会被
+[删除](docs/native-session-isolation.zh-CN.md#旧会话清理)。Node 启动时会在真实的工具沙箱里执行一条命令，
+如果它能碰到私有内容，Node 拒绝启动。
+
+Node 复用主机 Codex/Claude
 客户端认证，不需要在沙箱重新登录，也不强制增加 API key 环境变量。官方客户端
 负责认证。Claude 默认只开沙箱 Bash，客户端内文件工具需显式开启，其安全边界不同；
 Codex 在此模式关闭客户端内图片读取与主机通知命令。一个 Node 保留多个会话并支持 A-B-A
 恢复；native 客户端默认按共享主机 HOME 和 Provider 串行运行，减少共用登录的刷新重叠。
 `HOST_AUTH_CONCURRENCY=client-managed` 显式放开并发；独立的桌面和终端客户端不参与此锁。
+设置 `OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT=true` 后，等待这把锁的 Run 会多发一个
+`run.status.changed` 事件，`status` 和 `phase` 都是 `provider_waiting_host_lock`；默认关闭，
+关闭时事件流不变。
 
 详见[主机认证与原生隔离](docs/native-session-isolation.zh-CN.md)：macOS/Linux 安装、
 版本要求、迁移、网关行为及验收边界。这是源码变更，不会自动升级二进制或切换运行中

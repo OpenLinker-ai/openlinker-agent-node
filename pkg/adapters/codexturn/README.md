@@ -69,6 +69,23 @@ runs 1,100 short-lived commands, then still reaps a lingering descendant.
 Run these OS tests where macOS process-metadata access is allowed; a confined
 test runner returning EPERM is not a passing cleanup test.
 
+### Optional hooks and limits
+
+- `PreparedCommand.Started` runs once, right after the process starts. The function it
+  returns runs after the process has ended, and its error is reported together with
+  `ErrProcessCleanup`. Node uses it to measure a task and to stop the processes that remain
+  in its sandbox. If `Started` itself fails, the turn does not begin.
+- `Config.StartLimit` bounds the time until the thread is ready. After that the turn fails
+  with `ErrUnresponsive`. Zero means no limit, as before.
+
+### Causes of a failed turn
+
+A failed turn matches one of these with `errors.Is`, so callers need not read messages:
+`ErrAuthentication`, `ErrUsageLimit` (also status 402 and 429, and spending limits),
+`ErrServiceUnavailable` (the service cannot be reached or answers with 5xx), `ErrNoAnswer`,
+`ErrUnresponsive`, `ErrResponseMessageLimit`, `ErrSessionMissing` and `ErrProcessCleanup`.
+`ErrProcessCleanup` can occur together with another cause and must never be dropped.
+
 Product policy remains at the caller:
 
 - launch arguments, model/approval/sandbox choices and credential domains;

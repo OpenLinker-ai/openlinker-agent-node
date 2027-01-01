@@ -75,6 +75,9 @@ func configureProtectedAdapter(get EnvLookup, adapter Adapter) error {
 		}
 		a.policy = options
 	case *NativeAdapter:
+		if a.Config.Provider == "acp" {
+			return errors.New("protected execution is not available for ACP agents")
+		}
 		if a.Config.SessionIsolation.Enabled() {
 			return errors.New("protected execution requires a standard native provider")
 		}

@@ -11,7 +11,8 @@ It can adapt:
 - a local HTTP service;
 - an operator-chosen command;
 - an A2A JSON-RPC Agent;
-- a non-interactive Codex or Claude Code process, through this repository's native adapters.
+- a non-interactive Codex or Claude Code process, through this repository's native adapters;
+- Gemini CLI, or another agent that speaks the Agent Client Protocol (ACP).
 
 Agent Node is a deployable bridge for existing backends, not a mandatory intermediary. If a new Go, TypeScript, or Python
 Agent can use an OpenLinker SDK Runtime Worker directly, it does not need Agent
@@ -27,7 +28,7 @@ Node. A stable public HTTPS Agent or remote MCP server also does not need it.
 
 The long-lived Agent Token stays inside Agent Node. A backend that needs to call
 another Agent receives a short-lived localhost helper (HTTP/command) or
-Attempt-scoped MCP delegation tools (native Codex/Claude) instead.
+Attempt-scoped MCP delegation tools (Codex, Claude and ACP agents) instead.
 
 ## Technical boundary
 
@@ -59,7 +60,7 @@ does not provide an MCP Adapter.
 flowchart LR
   Core["OpenLinker Core"] <-->|"Runtime protocol"| SDK["openlinker-go RuntimeWorker"]
   SDK --> Handler["Agent Node Adapter"]
-  Handler -->|"HTTP, command, A2A, Codex, or Claude"| Backend["Private Agent backend"]
+  Handler -->|"HTTP, command, A2A, Codex, Claude, or ACP"| Backend["Private Agent backend"]
   Backend -->|"run-scoped helper"| Handler
   SDK --- Store["SDK FileRuntimeStore"]
   A2AClient["Legacy A2A client"] --> Compat["AgentNode card/auth/limits"]
@@ -72,8 +73,8 @@ flowchart LR
 Native Codex/Claude adapters consume the same owner-selected package versions as
 Plugin hosts. Import SKILL.md and supporting UTF-8 files in OpenLinker, associate
 an exact version with the Agent, and connect a compatible Node. New Runs snapshot
-that selection; retries retain their original versions. HTTP, command and A2A
-bridges do not advertise this contract: remote backends need an explicit loader.
+that selection; retries retain their original versions. HTTP, command, A2A and ACP
+bridges do not advertise this contract: those backends need an explicit loader.
 
 The SDK delivers Core-owned snapshots separately from ordinary task metadata.
 After native session isolation chooses the workspace, Node verifies the payload
@@ -206,6 +207,42 @@ space for journal/control progress. Corruption, authentication failure, a
 missing key, or exhausted capacity fails closed; unacknowledged Results are
 never expired or deleted.
 
+## Run as a background service
+
+On macOS and Linux the Node can install itself as a per-user background service
+that starts at login and restarts after a crash:
+
+```bash
+openlinker-agent-node service install --name claude-review --env-file ./claude-review.env
+openlinker-agent-node service status --name claude-review
+openlinker-agent-node service restart --name claude-review
+openlinker-agent-node service uninstall --name claude-review
+```
+
+The env file holds the same environment variables as a foreground start, one
+`NAME=value` per line without quotes, and `OPENLINKER_AGENT_NODE_DATA_DIR` must
+be an absolute path. `install` validates it like `--check-config`, copies it to
+a private `service.env` (mode `0600`, which may contain the Agent Token), starts
+the service and waits until the Node holds its data directory lock and reaches
+the platform. If the Node exits or never takes the lock, the install fails and
+is rolled back; if it holds the lock but the platform is not reachable yet, the
+install succeeds with a notice. A data directory that another installed service
+or a foreground Node is using is refused.
+
+`uninstall` keeps `service.env` and never touches the data directory;
+`--purge-env` also removes `service.env`. Installing a service does not change
+the Node's identity, credentials, enrolled features or persistent paths, and it
+does not upgrade the binary. The service gets a small fixed base environment
+plus `service.env` and nothing else from your shell or the service manager, so
+provider keys, configuration directories and proxies must be in the env file.
+The background `PATH` is not your shell's: use an absolute provider path or set
+`PATH` in the env file. On Linux, enable
+lingering (`loginctl enable-linger "$USER"`) to keep the service running after
+logout. Windows is not supported.
+
+See [Running Agent Node as a background service](docs/background-service.md)
+for file locations, the install rules, `status` fields and acceptance.
+
 ## Required Agent Node configuration
 
 At startup, the Go SDK Worker reads the public connection manifest from
@@ -221,6 +258,7 @@ stops startup instead of falling back to the ordinary API origin.
 | `OPENLINKER_NODE_ID` | Optional existing Runtime Node UUID; token-only discovery derives a stable token-scoped value when omitted |
 | `OPENLINKER_AGENT_ID` | Agent UUID; required for token-only Runtime |
 | `OPENLINKER_AGENT_TOKEN` | Long-lived Agent Token kept inside the node |
+| `OPENLINKER_AGENT_TOKEN_FILE` | Private file (mode `0600`, not on Windows) that holds the Agent Token; use one of the two |
 | `OPENLINKER_AGENT_NODE_DATA_DIR` | Directory selected for the SDK `FileRuntimeStore` |
 | `OPENLINKER_AGENT_NODE_MTLS_CERT_FILE` | Optional external-PKI certificate used only when discovery requires mTLS |
 | `OPENLINKER_AGENT_NODE_MTLS_KEY_FILE` | Optional external-PKI private key; configure the complete cert/key/CA group |
@@ -530,7 +568,7 @@ re-run on a new thread and completed tool calls are not replayed. The follow-up 
 prompt, not a tool switch: if the model still calls a tool, it runs under the same
 policy and the same Run timeout. The follow-up emits a `provider_continuing` status;
 if it succeeds the Run output includes `codex_max_messages_continued: true`, otherwise
-the Run fails with the original `max_messages` error. Cancellation interrupts the
+the Run fails with `PROVIDER_INCOMPLETE` and the original `max_messages` message. Cancellation interrupts the
 follow-up turn. It works with or without session reuse; with reuse the same thread is
 saved. Values follow the boolean rules below; other values fail before startup.
 
@@ -643,6 +681,24 @@ The `v0.1.57-rc.1` binary did not read this setting; setting an environment
 variable cannot repair that binary. Use a release containing this fix and follow
 the fresh-enrollment version-change procedure above; do not relabel it as rc.1.
 
+### `acp`
+
+Run Gemini CLI, or another agent that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com):
+
+```bash
+OPENLINKER_AGENT_NODE_ADAPTER=acp
+OPENLINKER_AGENT_NODE_ACP_AGENT=gemini
+OPENLINKER_AGENT_NODE_ACP_API_KEY_FILE=/srv/openlinker/private/gemini-key
+```
+
+The whole agent runs in Node's own sandbox. It gets an address and a key that are valid
+for one task; the real key stays in Node. Other agents are described in a small JSON file
+instead of code. Settings, the file format and limits are in the
+[agent adapter standard](docs/agent-adapter-standard.md).
+
+### Notes for `codex` and `claude`
+
 Both native adapters use this repository's `pkg/adapters`; shared protocol
 parsing, private session storage and process mechanisms live in its public
 leaf packages. The complete Codex app-server turn lifecycle is shared through
@@ -654,9 +710,10 @@ after scoped interruption and EOF shutdown. This is not an arbitrary process-tre
 or hostile-code isolation guarantee; see the leaf's [ownership and test
 limits](pkg/adapters/codexturn/README.md#macos-native-cancellation-and-ownership).
 No SDK, credential, session-store or tool-policy configuration changes are required.
-The pinned SDK is
-`v0.2.0-rc8.0.20260914164420-63fc87d73406`. Startup checks the installed
+The pinned SDK version is in [`go.mod`](go.mod). Startup checks the installed
 CLI version and required flags (tested baselines: Codex 0.153.0, Claude 2.1.259).
+Native isolation needs Claude 2.1.323, and Codex 0.156.0 on macOS, because older versions
+leave [gaps](docs/native-session-isolation.md#setup).
 Codex uses bounded JSONL final messages; Claude streams normalized progress.
 `CODEX_SESSION_REUSE` / `CLAUDE_SESSION_REUSE` and `*_SESSION_STORE` with the
 `OPENLINKER_AGENT_NODE_` prefix configure native session reuse. Core history
@@ -700,7 +757,7 @@ JSON array of allowed Agent UUIDs. The default transport host is the running
 is required. `OPENLINKER_AGENT_NODE_DELEGATION_PROXY_BIN` is an optional explicit
 host override; it must implement the frozen `openlinker.agent-host.v1` contract.
 Node implements `plugin capabilities` and
-`plugin delegation-proxy --host codex|claude`. The `plugin` prefix is the v1
+`plugin delegation-proxy --host codex|claude|acp`. The `plugin` prefix is the v1
 protocol name, not a dependency on Plugin. Node advertises `delegation_proxy`
 only and rejects Browser commands. These subprocess commands never start a
 Worker or read Node serving configuration. Check the installed binary with:
@@ -800,7 +857,9 @@ their lifetime follows client cancellation and the Core stream.
   closes the SDK store. The whole shutdown is bounded at 15s; a second signal
   while it is still running exits immediately through the same timeout path.
   Give the service manager more than 15s (for example `docker stop -t 20`) for
-  a clean exit.
+  a clean exit. Units written by `service install` allow 25s.
+- `service.env`, written by `service install`, can contain the Agent Token and
+  model API keys. It is private (`0600`) and is kept by a default `uninstall`.
 - Redact credentials, private URLs, customer payloads, and adapter logs before
   filing an issue.
 - Alert before the SDK spool reaches 80%. Free space or complete existing uploads;
@@ -829,7 +888,8 @@ the host. Node itself uses `NativeAdapter`.
 
 Run `openlinker-agent-node --check-config` with the **same environment as the
 service** before starting it. The JSON reports the build version, configured
-search/isolation/session policy and capacity. It omits credentials, endpoints,
+search/isolation/session policy, capacity and `runtime_features`, the capabilities
+this Node registers. It omits credentials, endpoints,
 identities and local paths. It performs configuration parsing only: no Worker,
 provider, network request, login or state write, and `provider_preflight` is
 `not_run`. A successful check does not establish filesystem enforcement or
@@ -844,7 +904,11 @@ spend their timeout waiting for the host-auth lock. These diagnostics do not
 change any setting. `http_adapter_url_missing`,
 `command_adapter_command_missing` and `a2a_adapter_base_url_missing` mean the
 selected adapter's target variable is unset, so every Run will fail; startup also
-logs this warning but still proceeds as before. Codex and Claude default to `SESSION_ISOLATION=native` with a
+logs this warning but still proceeds as before. `codex_programs_visible_on_macos`
+means that commands run by Codex on macOS can read the environment of other
+programs of the same account; see
+[what a task can still see](docs/native-session-isolation.md#what-a-task-can-still-see).
+Codex, Claude and ACP agents default to `SESSION_ISOLATION=native` with a
 private session root outside any git worktree (default
 `$HOME/.local/state/openlinker-agent-node-sessions`); set `off` explicitly to
 bridge a client in an existing workspace without isolation. Releases through
@@ -855,8 +919,17 @@ including `[]` or `null`, are rejected while isolation is off. Remove those
 settings for ordinary mode or explicitly enable native isolation; an empty
 network list must not be mistaken for an enforced offline policy in off mode.
 
-**Experimental and on by default for Codex/Claude, trusted callers only; no per-session resource quotas.** Node
-reuses the installed Codex/Claude client's authentication. Native mode does not
+OpenLinker refuses a registered Node whose version or capabilities changed. Turning
+isolation on or off changes them; see
+[isolation is part of the registration](docs/native-session-isolation.md#isolation-is-part-of-the-registration).
+
+**Experimental and on by default for Codex, Claude and ACP agents, trusted callers only.**
+Tasks have [limits](docs/native-session-isolation.md#resource-limits) for files, disk, memory
+and processes; conversations unused for 30 days are
+[deleted](docs/native-session-isolation.md#cleanup-of-old-sessions). At startup Node runs a
+command in the real tool sandbox and refuses to start if it can reach something private.
+
+Node reuses the installed Codex/Claude client's authentication. Native mode does not
 require another login or new API-key environment variables. The official client
 owns authentication. Claude defaults to sandboxed Bash; its in-process file tools
 require explicit opt-in and have a different security boundary. Codex disables
@@ -865,6 +938,10 @@ One Node retains multiple conversations and persistent A-B-A continuation. Nativ
 clients default to serial admission per shared host HOME/provider to reduce shared-login
 refresh overlap. `HOST_AUTH_CONCURRENCY=client-managed` explicitly opts into
 parallel clients; independently launched desktop/terminal clients are not locked.
+`OPENLINKER_AGENT_NODE_HOST_AUTH_WAIT_STATUS_EVENT=true` makes a Run that waits
+for this admission also emit one `run.status.changed` event with `status` and
+`phase` `provider_waiting_host_lock`; it is off by default and the event stream
+is unchanged while it is off.
 
 See [host-auth native isolation](docs/native-session-isolation.md) for macOS/Linux
 setup, supported clients, migration, gateway behavior and verification limits.
@@ -876,7 +953,7 @@ running Agents automatically. Ordinary/delegation behavior remains unchanged.
 Select registered MCP service tools on the Agent's Skill / MCP settings page.
 A compatible Host advertises `mcp_bindings.v1` after checking its local proxy and
 writable broker root. Core supplies a trusted selection snapshot on the next Run;
-the Host configures the installed Codex/Claude client with only those tools.
+the Host configures the installed Codex/Claude client or ACP agent with only those tools.
 No service credential is sent to the client. The same selection resumes the
 existing scoped conversation; changing or removing tools starts a fresh model
 session so stale tool configuration is not reused. Existing scope and native

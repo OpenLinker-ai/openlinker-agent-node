@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/OpenLinker-ai/openlinker-agent-node/internal/agentnode"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -31,7 +32,11 @@ func prepareCredentialCommand(args []string, stdout, stderr io.Writer) error {
 		return errors.New("runtime-credential prepare does not accept positional arguments")
 	}
 	options.ConfiguredNodeID = strings.TrimSpace(os.Getenv("OPENLINKER_NODE_ID"))
-	options.AgentToken = strings.TrimSpace(os.Getenv("OPENLINKER_AGENT_TOKEN"))
+	token, err := agentnode.AgentTokenFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	options.AgentToken = token
 	if configuredAgent := strings.TrimSpace(os.Getenv("OPENLINKER_AGENT_ID")); configuredAgent != "" && configuredAgent != options.AgentID {
 		return errors.New("credential preparation Agent ID differs from installation configuration")
 	}

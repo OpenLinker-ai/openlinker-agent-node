@@ -97,7 +97,7 @@ func TestCompiledNodeOwnsDelegationTransport(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("native delegation requires POSIX private sockets")
 	}
-	for _, provider := range []string{"codex", "claude"} {
+	for _, provider := range []string{"codex", "claude", "acp"} {
 		t.Run(provider+" MCP round trip", func(t *testing.T) { testNodeMCPRoundTrip(t, binary, provider) })
 	}
 	claude := buildTransportFixture(t, "claude", "./testdata/native-client")

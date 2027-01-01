@@ -12,10 +12,14 @@ import (
 	"syscall"
 
 	"github.com/OpenLinker-ai/openlinker-agent-node/internal/agentnode"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/providerprocess"
 )
 
 func main() {
 	logger := log.New(os.Stderr, "", log.LstdFlags)
+	if err := providerprocess.HideEnvironment(); err != nil {
+		logger.Fatalf("openlinker agent node cannot hide its secrets from other programs of this account: %v", err)
+	}
 	for _, arg := range os.Args[1:] {
 		if arg != "--native-binding" && !strings.HasPrefix(arg, "--native-binding=") {
 			continue
@@ -35,6 +39,12 @@ func main() {
 	if len(os.Args) > 1 {
 		if os.Args[1] == "runtime-credential" {
 			if err := prepareCredentialCommand(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				logger.Fatal(err)
+			}
+			return
+		}
+		if os.Args[1] == "service" {
+			if err := serviceMain(os.Args[2:], os.Stdout, os.Stderr); err != nil {
 				logger.Fatal(err)
 			}
 			return
