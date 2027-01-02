@@ -115,7 +115,7 @@ func (walk *diskWalk) count(parent *os.Root, name string, info fs.FileInfo) erro
 	}
 	walk.usage.total += allocated / names
 	if allocated > walk.threshold {
-		walk.usage.large[fileIdentity{device: uint64(stat.Dev), inode: stat.Ino, born: birthTime(parent, name, stat)}] = allocated
+		walk.usage.large[identifyFile(parent, name, stat)] = allocated
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/acpagent"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/collabcallers"
 )
 
 const (
@@ -22,12 +23,15 @@ const (
 	defaultMaxModelRequests = 1000
 )
 
-func acpAdapterFromEnv(get EnvLookup, authConcurrency string, authWaitEvent bool, envAllowlist []string) (Adapter, error) {
+func acpAdapterFromEnv(get EnvLookup, authConcurrency string, authWaitEvent bool, callers invitedCallerPolicy, envAllowlist []string) (Adapter, error) {
 	if authConcurrency != "" {
 		return nil, errors.New("HOST_AUTH_CONCURRENCY requires native Codex or Claude isolation")
 	}
 	if authWaitEvent {
 		return nil, errHostAuthWaitEventNeedsIsolation
+	}
+	if callers {
+		return nil, errors.New(collabcallers.Env + " is not available for ACP agents")
 	}
 	for name, advice := range map[string]string{
 		"OPENLINKER_AGENT_NODE_ACP_WEB_SEARCH":    "the agent itself decides about web search",
@@ -41,7 +45,7 @@ func acpAdapterFromEnv(get EnvLookup, authConcurrency string, authWaitEvent bool
 	if err != nil {
 		return nil, err
 	}
-	isolation, err := providerIsolationFromEnv(get, "acp", "", false)
+	isolation, err := providerIsolationFromEnv(get, "acp", "", false, false)
 	if err != nil {
 		return nil, err
 	}

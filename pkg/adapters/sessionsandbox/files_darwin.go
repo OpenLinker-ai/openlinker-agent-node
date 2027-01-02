@@ -7,7 +7,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func birthTime(_ *os.Root, _ string, stat *syscall.Stat_t) int64 { return stat.Birthtimespec.Nano() }
+func identifyFile(_ *os.Root, _ string, stat *syscall.Stat_t) fileIdentity {
+	return fileIdentity{device: uint64(stat.Dev), inode: stat.Ino, born: stat.Birthtimespec.Nano()}
+}
 
 func changeTime(stat *syscall.Stat_t) int64 { return stat.Ctimespec.Nano() }
 

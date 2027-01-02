@@ -88,6 +88,9 @@ func BoundReceipt(tools []BoundTool) map[string]any {
 }
 
 func (b *Broker) callTool(name string, raw []byte) (any, error) {
+	if name == questionTool {
+		return b.askUser(raw)
+	}
 	for _, tool := range b.boundTools {
 		if tool.Name != name {
 			continue

@@ -210,6 +210,132 @@ Windows 不支持。
 服务，可以使用 `ws`；只有明确知道网络不支持 WebSocket 时才固定为 `pull`。切换时会
 由 SDK 实现，并沿用当前 session identity、journal、加密 spool、lease 和逐 Run 的取消状态。
 
+## 接受受邀调用者
+
+在服务环境中设置 `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS=true`，允许支持协作的 Core
+把依据邀请授权创建的 Run 派给此 Node。开关**默认关闭**。未设置、空值或只有空白字符时，
+原有特性集合不变。支持 `true/false`、`1/0`、`yes/no` 和 `on/off`，忽略大小写和首尾空白。
+其他值会在服务发现前报错退出。用相同环境运行 `openlinker-agent-node --check-config`，
+可查看顶层布尔字段 `accept_invited_callers`。该字段只反映配置，登记与 Provider 预检在实际启动时进行。
+
+开启后，SDK Worker 在原有 Runtime 特性上追加 `collab_callers.v1`。Core 负责邀请、授权和派发，
+未声明特性的 Node 仍可处理符合条件的普通 Run。如果在线的 Node 都缺少此特性，需要该特性的
+排队任务会显示等待原因 `missing_feature`。开关不会向后端请求或模型提示中添加授权编号、
+授权版本或所需特性。
+
+- **Codex 和 Claude** 必须开启[原生会话隔离](docs/native-session-isolation.zh-CN.md)。
+  设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` 或启用 Codex 模拟响应会导致启动失败。
+  执行时必须有 Core 提供的可信主体和当前会话。各主体和会话分开存储，但仍使用主机登录和已配置
+  的工具权限。只邀请可信的人。
+- **HTTP、OpenClaw、命令和 A2A** 的隔离由操作者和后端负责。请先核实文件、凭据、工具和外部服务
+  的访问范围。特性登记无法证明这些防护已经生效。
+
+已登记的 Node 开启或关闭开关都会改变特性集合。同版本沿用原身份重启时，Core 会拒绝不一致
+的特性集合。请通过[受控版本升级](docs/controlled-upgrade.md)明确指定完整的 `target_features`，
+或用新身份、新凭据和新的私有数据目录重新登记。**撤掉特性前**，先关闭该 Agent 的邀请，
+等待受影响的 Run 排空或撤销相关授权，并确认执行与 SDK 上传均已结束。保留原数据目录和 spool。
+
+## 执行中提问和已绑定 MCP 的审批
+
+`OPENLINKER_AGENT_INTERACTIONS` 默认关闭。开启后，启动时要求标准执行配置，
+使用 Codex CLI 0.180.0 或 Claude Code 2.1.358。预检通过后 Worker 才声明提问和
+已绑定 MCP 的审批能力。Core 判断本次分配能否等待以及哪些操作需要审批。决定仅对
+本次尝试、绑定和原始参数有效。
+
+原生会话隔离使用独立的执行配置。将交互与受邀原生调用分别登记，使用各自的数据目录。
+保留受邀调用者所需的隔离。变更特性时按上面的登记流程处理。
+
+## 受保护会话与有限并行委派
+
+下列开关默认关闭，需要兼容的 Core 与 Go SDK。使用单独登记的标准 Codex 0.180.0 或
+Claude Code 2.1.358 实例，设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`。
+保留现有原生隔离和受邀调用者实例。变更能力请按[受控升级](docs/controlled-upgrade.md)
+重新登记，保留原数据目录和待交结果，不共用 Worker 数据目录。
+
+| 环境变量 | 设为 `true` 后的能力 |
+| --- | --- |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | 通过隔离的原生 Agent 接受 Core 绑定的封闭会话。 |
+| `OPENLINKER_AGENT_PROPOSAL_FILES` | 按顺序接收只读材料，须同时开启受保护会话。 |
+| `OPENLINKER_AGENT_DELEGATION_READONLY` | 接受批次中的只读子运行，专用通道仅传已核准的消息。 |
+| `OPENLINKER_AGENT_DELEGATION_BATCH` | 为已获批准的原生父运行提供三个批次工具。`OPENLINKER_AGENT_NODE_DELEGATION_TARGETS` 需给出 2 至 32 个互异 UUID 的 JSON 数组。 |
+
+仅已协商且已获权的父尝试可用 `delegate_batch`、`get_delegated_batch` 和
+`wait_delegated_batch`。Core 校验目标、顺序、精确内容、并行上下限、截止和费用。
+每组有 2 至 4 个互异目标，固定 `join=all`。结果未明时只用原键重试原请求。
+组、每槽和旧单次委派共同使用 64 个请求键。未完成时用 `next_seq` 继续查询或等待，
+每次最多 30 秒并受尝试剩余时限约束。汇合待核时 SDK 保留同一父结果。只开子能力的
+实例不能当父实例，双开时额外声明 `delegation_parent.v1`。
+
+会话和只读子运行须经操作员批准，普通与隔离执行使用同一 Agent。
+在 `OPENLINKER_AGENT_NODE_CODEX_` 或 `OPENLINKER_AGENT_NODE_CLAUDE_` 后接
+`BIN`、`WORKSPACE` 和 `MODEL`，指定原生 arm64 二进制绝对路径、工作目录绝对路径及模型。
+启动时核对命令摘要、版本和沙箱，脚本及未验证版本不能登记。仅承接父任务的配置不变。
+
+| 变量 | 配置 |
+| --- | --- |
+| `OPENLINKER_AGENT_INSTRUCTION_FILE` | 工作目录下获批准的 `AGENTS.md`（Codex）或 `CLAUDE.md`（Claude）绝对路径。 |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | 普通模型服务以 `/v1` 结尾的 HTTPS 地址。与 `OPENLINKER_AGENT_NODE_CODEX_BASE_URL` 完全相同，或去掉 `/v1` 后与 `OPENLINKER_AGENT_NODE_CLAUDE_BASE_URL` 相同。 |
+| `OPENLINKER_AGENT_READONLY_MODEL` | 与普通 Agent 完全相同的模型标识。 |
+| `OPENLINKER_AGENT_READONLY_ROOT` | 运行用户拥有的独立绝对路径，权限 0700，父目录已存在。放在普通提供方工作区外，重启时保留。 |
+| `OPENLINKER_AGENT_READONLY_KEY_FILE` | 可选的 HTTPS 专用凭据文件，只允当前用户访问，凭据应仅可调用该模型。 |
+
+保留普通命令的 `CODEX_API_KEY`、`ANTHROPIC_API_KEY` 或 `ANTHROPIC_API_KEY_FILE`。
+Claude 使用显式 API 认证，受保护通道只用其专用凭据。设置
+`OPENLINKER_SKILL_PACKAGES_DISABLED=true`，在上述提供方前缀后设置
+`WEB_SEARCH=false` 和 `SESSION_REUSE=false`。Codex 另设
+`OPENLINKER_AGENT_NODE_CODEX_IMAGE_INPUT=false` 和
+`OPENLINKER_AGENT_NODE_CODEX_FILE_INPUT=false`。保持自动续写、环境透传、代理及其他指令来源关闭。
+
+使用一份非空、最多 32 KiB 的 UTF-8 原指令。目录和文件归运行用户所有，禁止组和他人写入。
+软链、包含其他文件的语法（含 `@`）、项目或用户额外规则、技能和冲突设置会阻止登记。
+先确认原文可提交给模型。两个入口都把同一原文交给 Codex 开发者指令或 Claude 系统提示。
+使用前复核来源，变更后先排空再登记。旧绑定或缺失绑定不能续跑受保护任务。
+
+登记前，以运行用户在目标机器上按拟启用的完整配置执行
+`openlinker-agent-node --native-binding`，不附加其他参数。Codex 和 Claude
+这两种配置都只在专门登记的实例上设置 `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`。
+这会关闭普通原生会话隔离。依赖宿主登录或受邀调用的既有 Agent 保留原默认设置。
+受保护通道自行隔离原生命令，不恢复普通会话。
+
+按上文使用显式 API 认证，无需提供平台凭据。命令在本机检查普通 CLI、指令来源和受保护沙箱，
+执行本地测试交互，可能初始化私有只读根目录。它不联系 Core 或模型服务，不启动 Worker，
+也不能验证远端访问权限。成功时标准输出只有一行，由 `native_binding.v1.` 和 64 位小写
+十六进制组成。失败返回非零状态，标准输出为空。在 Core 核准前逐项复核配置和输出值，
+变更服务、模型、指令或受保护能力后重新检查。仅执行该命令不会授权任务。
+
+启动时在本机验证隔离命令。每轮授权后只发一次非流式请求，Codex 以 `store:false`
+调用 `POST /v1/responses`，Claude 调用 `POST /v1/messages`。
+端点应关闭服务端动作、检索和记忆，登记前核对第三方留存策略。宿主不发送原生会话、
+工具、路径、浏览器状态、平台凭据或旧响应引用。仅接受一条完整助手文本。
+会话回复和每条用户消息分别限 4000 个 Unicode 字符。历史仅取 Core 核准的同根纯文本对话，
+启动摘要绑定独立实例、主体、模型和策略。只读批次子任务的回复最多 16000 个 Unicode 字符。
+宿主将这项上限作为固定系统消息单独发送，保留已确认的用户消息原文，不附带对话历史。
+
+原生客户端在隔离命令内核对指令并准备请求，随后由宿主自行组装发给模型的请求。
+因此以下设置与普通 Agent 运行不同：
+
+- 不沿用推理强度、思考预算和客户端的其他模型选项，由模型服务采用自身默认值。
+- Claude 请求的 `max_tokens` 固定为 16384，包含推理内容。达到上限被截断的回答按失败处理，不交付部分内容。
+- 一轮从本机检查到模型返回最长 130 秒，较慢的推理模型可能超时。
+- 历史和材料由宿主附加，原生客户端不读取。
+
+登记前应以实际模型和有代表性的问题试用。
+
+材料先传正文，随后按序传 1 至 3 件 UTF-8 文本或静态 PNG，文件合计最多 10 MiB。
+宿主把连续分段和凭据同步落盘后才确认，整件核验并通过最终授权才调用模型。
+临时文件先解除目录链接再写入。私有 `receipts` 目录仅留核对所需的范围、摘要和时间。
+请求发出后中断且未核实终止时，应保留凭据，通过 Core 核对后再处理占用。
+
+## 明确声明文本成品来源
+
+HTTP、OpenClaw 或 command 后端确能保证固定交付形式时，可将
+`OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE` 设为 `final_only`、`stream_only` 或
+`both` 之一。每个拟共享项须明确给出稳定 `artifact_id`、`artifact_type:"text"` 和
+`visibility:"shared"`。完整 JSON 报告中 `output.artifacts` 与顶层 `events` 配套返回，
+也可经 helper 顺序上送 `run.artifact.delta`。双路编号相同，最后一段标
+`last_chunk:true`，保留空串重置。Core 核对真实尝试、事件顺序、终态和现权后才共享。
+普通摘要不生成共享件。未配置时保留旧桥接行为。
+
 ## Backend envelope
 
 HTTP 和 command backend 会收到 run envelope。启用本地 helper 时，URL 和本次 run

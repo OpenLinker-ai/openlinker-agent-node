@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentprompt"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 )
 
 type ProviderConfig struct {
+	Original       *agentprompt.Source `json:"-"`
+	interactions   agentdelegation.Interactions
 	boundMCPTools  []agentdelegation.BoundTool
 	boundMCPDigest string
 	// SessionIsolation is experimental; its configuration is not a stable API.
@@ -33,6 +36,7 @@ type ProviderConfig struct {
 	DelegationProxyBin      string
 	DelegationBrokerRoot    string
 	DelegationSocket        string
+	DelegationBatch         bool
 	// Version is supplied by the embedding executable for provider metadata.
 	Version      string
 	Provider     string
@@ -103,6 +107,8 @@ type ConversationMessage struct {
 }
 
 type RunContext struct {
+	Batches                    agentdelegation.Batches
+	Interactions               agentdelegation.Interactions
 	MCPSnapshot                any
 	BoundMCPTools              []agentdelegation.BoundTool
 	BoundMCPDigest             string

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
 
@@ -61,6 +62,8 @@ type HelperEndpoints struct {
 }
 
 type RunContext struct {
+	Batches           agentdelegation.Batches
+	Interactions      agentdelegation.Interactions
 	MCPSnapshot       any
 	PackageSnapshot   any
 	AttemptDeadlineAt time.Time

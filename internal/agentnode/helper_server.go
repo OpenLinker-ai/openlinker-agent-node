@@ -17,8 +17,9 @@ import (
 const maxHelperBodyBytes = 1024 * 1024
 
 type LocalHelperServer struct {
-	Host string
-	Port int
+	strictArtifacts bool
+	Host            string
+	Port            int
 
 	server   *http.Server
 	listener net.Listener
@@ -51,19 +52,22 @@ func (s *LocalHelperServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.listener = listener
 	address := listener.Addr().(*net.TCPAddr)
-	s.baseURL = fmt.Sprintf("http://%s:%d", address.IP.String(), address.Port)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/a2a/call", s.handleCallAgent)
 	mux.HandleFunc("/events", s.handleEvent)
-	s.server = &http.Server{
+	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
+	s.mu.Lock()
+	s.listener = listener
+	s.baseURL = fmt.Sprintf("http://%s:%d", address.IP.String(), address.Port)
+	s.server = server
+	s.mu.Unlock()
 	go func() { // #nosec G118 -- parent context is already canceled; shutdown needs its own bounded context.
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
@@ -71,7 +75,7 @@ func (s *LocalHelperServer) Start(ctx context.Context) error {
 		_ = s.Stop(shutdownCtx)
 	}()
 	go func() {
-		if err := s.server.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			// The node owns lifecycle logging; keep helper silent here.
 		}
 	}()
@@ -95,16 +99,17 @@ func (s *LocalHelperServer) CreateSession(runID string, runCtx *RunContext) *Loc
 	state := &helperSessionState{runID: runID, runCtx: runCtx}
 	s.mu.Lock()
 	s.sessions[token] = state
+	baseURL := s.baseURL
 	s.mu.Unlock()
 	info := &HelperInfo{
-		BaseURL: s.baseURL,
+		BaseURL: baseURL,
 		Token:   token,
 		Headers: map[string]string{
 			"authorization": "Bearer " + token,
 		},
 		Endpoints: HelperEndpoints{
-			CallAgent: s.baseURL + "/a2a/call",
-			Events:    s.baseURL + "/events",
+			CallAgent: baseURL + "/a2a/call",
+			Events:    baseURL + "/events",
 		},
 	}
 	return &LocalHelperSession{
@@ -138,7 +143,7 @@ func (s *LocalHelperServer) handleEvent(w http.ResponseWriter, r *http.Request) 
 		EventType string `json:"event_type"`
 		Payload   any    `json:"payload"`
 	}
-	if err := decodeHelperJSON(r, &body); err != nil {
+	if err := decodeHelperBody(r, &body, s.strictArtifacts); err != nil {
 		writeJSON(w, http.StatusBadRequest, JSONMap{"error": JSONMap{"code": "INVALID_JSON", "message": err.Error()}})
 		return
 	}
@@ -149,6 +154,9 @@ func (s *LocalHelperServer) handleEvent(w http.ResponseWriter, r *http.Request) 
 	if body.EventType == "" {
 		writeJSON(w, http.StatusBadRequest, JSONMap{"error": JSONMap{"code": "INVALID_EVENT", "message": "event_type is required"}})
 		return
+	}
+	if s.strictArtifacts && body.EventType == "run.artifact.delta" {
+		restrictArtifact(body.Payload, true)
 	}
 	if session.runCtx.emitChecked != nil {
 		if err := session.runCtx.emitChecked(body.EventType, body.Payload); err != nil {
@@ -228,6 +236,10 @@ func (s *LocalHelperServer) authenticate(r *http.Request) *helperSessionState {
 }
 
 func decodeHelperJSON(r *http.Request, value any) error {
+	return decodeHelperBody(r, value, false)
+}
+
+func decodeHelperBody(r *http.Request, value any, strictEvent bool) error {
 	defer r.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxHelperBodyBytes+1))
 	if err != nil {
@@ -235,6 +247,9 @@ func decodeHelperJSON(r *http.Request, value any) error {
 	}
 	if len(raw) > maxHelperBodyBytes {
 		return fmt.Errorf("request body exceeds %d bytes", maxHelperBodyBytes)
+	}
+	if strictEvent && !strictHelperEvent(raw) {
+		return errArtifactReport
 	}
 	return decodeStrictJSON(raw, value)
 }

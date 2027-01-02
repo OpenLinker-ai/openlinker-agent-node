@@ -32,6 +32,12 @@ func runCodexRPCTurn(ctx context.Context, bin, workspace, sandbox, sessionID, pr
 	if config.codexGatewayKey != "" {
 		overrides["model_providers.openlinker_proxy.experimental_bearer_token"] = json.RawMessage(jsonString(config.codexGatewayKey))
 	}
+	if config.Original != nil {
+		if err := config.Original.Verify(); err != nil {
+			return "", "", false, err
+		}
+		config.Original.Codex(overrides)
+	}
 	var before func(context.Context, *codexrpc.Client) error
 	if config.toolPolicy != nil && runtime.GOOS == "linux" {
 		before = func(_ context.Context, _ *codexrpc.Client) error {

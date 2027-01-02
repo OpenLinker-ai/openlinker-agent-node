@@ -14,13 +14,14 @@ import (
 // credentials, endpoints, identities, paths, model names and arbitrary env values.
 // Loading configuration does not run provider/OS preflight or verify enforcement.
 type ConfigurationReport struct {
-	Version           string              `json:"version"`
-	Scope             string              `json:"scope"`
-	ProviderPreflight string              `json:"provider_preflight"`
-	Capacity          int64               `json:"capacity"`
-	RuntimeFeatures   []string            `json:"runtime_features"`
-	Native            *NativePolicyReport `json:"native,omitempty"`
-	Warnings          []string            `json:"warnings,omitempty"`
+	Version              string              `json:"version"`
+	Scope                string              `json:"scope"`
+	ProviderPreflight    string              `json:"provider_preflight"`
+	Capacity             int64               `json:"capacity"`
+	AcceptInvitedCallers bool                `json:"accept_invited_callers"`
+	RuntimeFeatures      []string            `json:"runtime_features"`
+	Native               *NativePolicyReport `json:"native,omitempty"`
+	Warnings             []string            `json:"warnings,omitempty"`
 }
 
 type NativePolicyReport struct {
@@ -60,6 +61,9 @@ func sessionLimitsReport(config sessionsandbox.Config) *SessionLimitsReport {
 
 func (node *Node) ConfigurationReport() ConfigurationReport {
 	report := ConfigurationReport{Version: AgentNodeVersion, Scope: "configured_policy", ProviderPreflight: "not_run", Capacity: node.Capacity, RuntimeFeatures: node.registeredFeatures()}
+	if policy, ok := node.Adapter.(interface{ acceptsInvitedCallers() bool }); ok {
+		report.AcceptInvitedCallers = policy.acceptsInvitedCallers()
+	}
 	for _, warning := range adapterConfigurationWarnings(node.Adapter) {
 		report.Warnings = append(report.Warnings, warning.code)
 	}

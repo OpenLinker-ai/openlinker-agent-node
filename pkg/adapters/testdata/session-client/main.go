@@ -131,8 +131,9 @@ func codex() {
 
 func probe(prompt, id string) string {
 	var spec struct {
-		Memory string
-		Wait   bool
+		Memory        string
+		Wait          bool
+		IncludePrompt bool
 	}
 	if match := regexp.MustCompile(`fixture_spec=([A-Za-z0-9+/=]+)`).FindStringSubmatch(prompt); len(match) == 2 {
 		raw, _ := base64.StdEncoding.DecodeString(match[1])
@@ -160,7 +161,11 @@ func probe(prompt, id string) string {
 		}
 	}
 	cwd, _ := os.Getwd()
-	raw, _ := json.Marshal(map[string]any{"id": id, "workspace": cwd, "previous": string(previous), "home": os.Getenv("HOME")})
+	report := map[string]any{"id": id, "workspace": cwd, "previous": string(previous), "home": os.Getenv("HOME")}
+	if spec.IncludePrompt {
+		report["prompt"] = prompt
+	}
+	raw, _ := json.Marshal(report)
 	return string(raw)
 }
 

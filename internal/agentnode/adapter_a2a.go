@@ -12,6 +12,7 @@ import (
 )
 
 type A2AAdapter struct {
+	invitedCallerPolicy
 	BaseURL             string
 	Token               string
 	Headers             map[string]string
