@@ -162,13 +162,23 @@ func unisolatedAdapterOptions(get EnvLookup, authConcurrency string, authWaitEve
 }
 
 // providerIsolationFromEnv applies the native default for Codex and Claude.
-func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string, authWaitEvent bool) (sessionsandbox.Config, error) {
+func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string, authWaitEvent bool, callers invitedCallerPolicy) (sessionsandbox.Config, error) {
 	// Only the Codex adapter reads its mock response, which starts no client and
 	// so keeps the unisolated default. A leftover Codex mock variable must never
 	// turn off isolation for the real Claude client.
 	mock := provider == "codex" && get("OPENLINKER_AGENT_NODE_CODEX_MOCK_RESPONSE") != ""
-	c, err := sessionIsolationFromEnv(get, !mock)
+	hint := nativeIsolationHint
+	if callers {
+		hint = ""
+	}
+	c, defaulted, err := parseSessionIsolation(get, !mock)
 	if err != nil {
+		if defaulted && hint != "" {
+			err = errors.New(err.Error() + hint)
+		}
+		return c, err
+	}
+	if err := callers.checkNative(c.Enabled(), mock); err != nil {
 		return c, err
 	}
 	if c.Enabled() && mock {
@@ -183,22 +193,22 @@ func providerIsolationFromEnv(get EnvLookup, provider, authConcurrency string, a
 	if !c.Enabled() {
 		return c, nil
 	}
-	return c, nativeProviderOptions(get, provider)
+	return c, nativeProviderOptions(get, provider, hint)
 }
 
 // Native mode always runs the client in a private per-conversation workspace.
 // Reject settings it would otherwise ignore or contradict, so an operator who
 // pointed the Agent at a project does not assume the project is still in use.
-func nativeProviderOptions(get EnvLookup, provider string) error {
+func nativeProviderOptions(get EnvLookup, provider, hint string) error {
 	prefix := "OPENLINKER_AGENT_NODE_" + strings.ToUpper(provider) + "_"
 	if get(prefix+"WORKSPACE") != "" {
-		return errors.New(prefix + "WORKSPACE is not used with native isolation, which runs each conversation in a private workspace; remove it (set OPENLINKER_AGENT_NODE_ADAPTER=" + provider + " if it selected the adapter)" + nativeIsolationHint)
+		return errors.New(prefix + "WORKSPACE is not used with native isolation, which runs each conversation in a private workspace; remove it (set OPENLINKER_AGENT_NODE_ADAPTER=" + provider + " if it selected the adapter)" + hint)
 	}
 	if get(prefix+"SESSION_STORE") != "" {
-		return errors.New(prefix + "SESSION_STORE is not used with native isolation, which keeps each session map with its conversation; remove it" + nativeIsolationHint)
+		return errors.New(prefix + "SESSION_STORE is not used with native isolation, which keeps each session map with its conversation; remove it" + hint)
 	}
 	if v := get(prefix + "SESSION_REUSE"); v != "" && !boolOption(v, false) {
-		return errors.New("native isolation requires " + prefix + "SESSION_REUSE=true" + nativeIsolationHint)
+		return errors.New("native isolation requires " + prefix + "SESSION_REUSE=true" + hint)
 	}
 	return nil
 }

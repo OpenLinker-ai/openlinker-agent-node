@@ -7,6 +7,17 @@ runtime protocol, adapter interfaces, and CLI behavior are declared stable.
 
 ## Unreleased
 
+- Add opt-in handler questions and bound MCP approvals for verified standard
+  profiles with `OPENLINKER_AGENT_INTERACTIONS`. Invited native callers require
+  a separate, isolated profile. Keep existing session roots when recognizing
+  Codex's Linux `tmp/arg0-linux` layout and the earlier `tmp/arg0` layout.
+
+- Add `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS` (default off) and the
+  `accept_invited_callers` configuration report field. Opting in advertises
+  `collab_callers.v1`. Codex and Claude require native isolation. Changing an
+  enrollment requires a controlled version change or fresh enrollment.
+  [Drain affected Runs before removing the feature](README.md#accepting-invited-callers).
+
 - New `acp` adapter: connect Gemini CLI, or another agent that speaks the Agent Client
   Protocol, with `OPENLINKER_AGENT_NODE_ADAPTER=acp`. The whole agent runs in Node's own
   sandbox (macOS Seatbelt, Linux bubblewrap) and reaches only a model gateway with a key

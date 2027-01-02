@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agentdelegation"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/agenthost"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/hostpolicy"
+	"os"
 	"sync"
+	"sync/atomic"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/sessionsandbox"
@@ -16,22 +19,48 @@ import (
 // NativeAdapter embeds the canonical Codex/Claude/ACP execution backend. Agent Node
 // owns hosting and SDK lifecycle, and never reimplements a provider protocol.
 type NativeAdapter struct {
-	Config         agentexec.ProviderConfig
-	APIKeyFile     string
-	once           sync.Once
-	provider       agentexec.Provider
-	providerErr    error
-	configOnce     sync.Once
-	preparedConfig agentexec.ProviderConfig
-	configErr      error
-	limitations    []string
+	invitedCallerPolicy
+	policy              hostpolicy.Options
+	preparedPolicy      hostpolicy.Options
+	protected           atomic.Pointer[hostpolicy.Support]
+	interactionFeatures atomic.Pointer[[]string]
+	Config              agentexec.ProviderConfig
+	once                sync.Once
+	provider            agentexec.Provider
+	providerErr         error
+	configOnce          sync.Once
+	preparedConfig      agentexec.ProviderConfig
+	configErr           error
+	APIKeyFile          string
+	limitations         []string
 }
 
 func (adapter *NativeAdapter) configuration() (agentexec.ProviderConfig, error) {
 	adapter.configOnce.Do(func() {
+		if err := adapter.invitedCallerPolicy.checkNative(adapter.Config.SessionIsolation.Enabled(), false); err != nil {
+			adapter.configErr = err
+			return
+		}
 		adapter.preparedConfig, adapter.configErr = prepareNativeCredentials(adapter.Config)
 		if adapter.configErr == nil {
 			adapter.preparedConfig, adapter.configErr = prepareAgentKey(adapter.preparedConfig, adapter.APIKeyFile)
+		}
+		adapter.preparedConfig.DelegationBatch = adapter.policy.Batch
+		adapter.preparedPolicy = adapter.policy
+		if adapter.configErr == nil && adapter.policy.ReadOnly.Enabled() {
+			cfg := &adapter.preparedConfig
+			if cfg.Env == nil {
+				cfg.Env = os.Environ()
+			}
+			base := cfg.CodexBaseURL
+			if cfg.Provider == "claude" {
+				base = cfg.ClaudeBaseURL
+			}
+			adapter.preparedPolicy, adapter.configErr = adapter.policy.Bind(hostpolicy.Profile{
+				Provider: cfg.Provider, Executable: cfg.Bin, Workspace: cfg.Workspace, Model: cfg.Model, Endpoint: base, Environment: cfg.Env,
+				Additional: base == "" || !ordinaryCredentialPresent(cfg.Provider, cfg.Env) || cfg.SessionReuse || cfg.SessionIsolation.Enabled() || cfg.WebSearch || cfg.CodexImageInput || cfg.CodexFileInput || cfg.CodexContinueOnMaxMessages || len(cfg.EnvAllowlist) > 0,
+			})
+			cfg.Original = adapter.preparedPolicy.Source
 		}
 	})
 	return adapter.preparedConfig, adapter.configErr
@@ -51,6 +80,15 @@ func (adapter *NativeAdapter) backend() (agentexec.Provider, error) {
 	return adapter.provider, adapter.providerErr
 }
 
+func (adapter *NativeAdapter) configuredInteractions(version string) ([]string, error) {
+	config := adapter.Config
+	profile := config.ExecutionProfile
+	if config.SessionIsolation.Enabled() {
+		profile = "native"
+	}
+	return agentdelegation.ConfiguredInteractions(os.Getenv(agentdelegation.InteractionEnv), config.Provider, version, profile)
+}
+
 func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	config, err := adapter.configuration()
 	if err != nil {
@@ -59,7 +97,12 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if adapter.limitations, err = agentexec.VerifySessionIsolation(ctx, config); err != nil {
 		return err
 	}
-	if _, err := agentexec.CheckProviderCLI(ctx, config); err != nil {
+	version, err := agentexec.CheckProviderCLI(ctx, config)
+	if err != nil {
+		return err
+	}
+	features, err := adapter.configuredInteractions(version)
+	if err != nil {
 		return err
 	}
 	if len(config.DelegationTargets) == 0 {
@@ -70,8 +113,20 @@ func (adapter *NativeAdapter) Preflight(ctx context.Context) error {
 	if err = agentdelegation.CheckBrokerRoot(config.DelegationBrokerRoot); err != nil {
 		return fmt.Errorf("MCP delivery preflight: private broker unavailable: %w", err)
 	}
-	_, err = adapter.backend()
-	return err
+	if _, err = adapter.backend(); err != nil {
+		return err
+	}
+	profile := config.ExecutionProfile
+	if config.SessionIsolation.Enabled() {
+		profile = "native"
+	}
+	protected, err := adapter.preparedPolicy.Prepare(ctx, "node_readonly_v1", config.Provider, version, profile, config.DelegationTargets)
+	if err != nil {
+		return err
+	}
+	adapter.protected.Store(protected)
+	adapter.interactionFeatures.Store(&features)
+	return nil
 }
 
 func (adapter *NativeAdapter) IsolationLimitations() []string { return adapter.limitations }
@@ -86,12 +141,21 @@ func (adapter *NativeAdapter) UncheckedLogin() string {
 
 func (adapter *NativeAdapter) RuntimeFeatures() []string {
 	features := skillpackages.Features(adapter.Config.Provider)
+	if adapter.policy.ReadOnly.Enabled() {
+		features = nil
+	}
 	// Startup preflight fails explicitly; transient failures must not shrink an enrolled feature set.
 	features = append(features, agentdelegation.Feature, openlinker.RuntimeDelegatedRunReadFeature)
 	if adapter.Config.SessionIsolation.Enabled() {
 		features = append(features, sessionsandbox.Feature)
 	}
-	return features
+	if supported := adapter.interactionFeatures.Load(); supported != nil {
+		features = append(features, (*supported)...)
+	}
+	if support := adapter.protected.Load(); support != nil {
+		features = append(features, support.Features...)
+	}
+	return append(features, adapter.invitedCallerPolicy.RuntimeFeatures()...)
 }
 
 func (adapter *NativeAdapter) StopLeftovers(ctx context.Context) (int, error) {
@@ -108,6 +172,8 @@ func (adapter *NativeAdapter) Run(ctx context.Context, input any, run RunContext
 		return nil, err
 	}
 	native := agentexec.RunContext{
+		Batches:         run.Batches,
+		Interactions:    run.Interactions,
 		MCPSnapshot:     run.MCPSnapshot,
 		PackageSnapshot: run.PackageSnapshot,
 		RunID:           run.RunID, AgentID: run.AgentID, Input: input,

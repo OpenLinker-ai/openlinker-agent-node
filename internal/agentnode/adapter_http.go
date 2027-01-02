@@ -10,6 +10,8 @@ import (
 )
 
 type HTTPAdapter struct {
+	invitedCallerPolicy
+	artifacts  artifactSource
 	URL        string
 	Headers    map[string]string
 	HTTPClient *http.Client
@@ -47,6 +49,13 @@ func (a HTTPAdapter) Run(ctx context.Context, input any, runCtx RunContext) (any
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if a.artifacts != "" {
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			res.Body.Close()
+			return nil, fmt.Errorf("HTTP adapter returned %d", res.StatusCode)
+		}
+		return readArtifactResponse(res)
 	}
 	jsonBody, _ := readJSONResponse(res)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {

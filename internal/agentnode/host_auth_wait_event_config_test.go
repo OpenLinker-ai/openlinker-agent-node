@@ -55,7 +55,7 @@ func TestHostAuthWaitStatusEventIsOffByDefault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures(provider, "session_isolation.v1") +
+			want := `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"accept_invited_callers":false,` + nativeFeatures(provider, "session_isolation.v1") +
 				`,"native":{"provider":"` + provider + `","web_search":true,"session_isolation":"native","session_reuse":true,"host_auth_concurrency":"serial","mock":false,` +
 				`"session_limits":{"max_file_mb":2048,"max_disk_mb":10240,"max_memory_mb":8192,"max_processes":512,"min_free_disk_mb":1024,"retention_days":30}}`
 			if provider == "codex" && runtime.GOOS == "darwin" {
@@ -75,11 +75,11 @@ func TestDefaultConfigurationReportsKeepTheirShape(t *testing.T) {
 		want   string
 	}{
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "http", "OPENLINKER_AGENT_NODE_HTTP_URL": "http://127.0.0.1:1/run"},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + reportedFeatures() + `}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"accept_invited_callers":false,` + reportedFeatures() + `}`},
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "codex", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CODEX_WORKSPACE": workspace},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures("codex") + `,"native":{"provider":"codex","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"accept_invited_callers":false,` + nativeFeatures("codex") + `,"native":{"provider":"codex","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
 		{values: map[string]string{"OPENLINKER_AGENT_NODE_ADAPTER": "claude", "OPENLINKER_AGENT_NODE_SESSION_ISOLATION": "off", "OPENLINKER_AGENT_NODE_CLAUDE_WORKSPACE": workspace},
-			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,` + nativeFeatures("claude") + `,"native":{"provider":"claude","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
+			want: `{"version":"` + AgentNodeVersion + `","scope":"configured_policy","provider_preflight":"not_run","capacity":1,"accept_invited_callers":false,` + nativeFeatures("claude") + `,"native":{"provider":"claude","web_search":true,"session_isolation":"off","session_reuse":false,"mock":false},"warnings":["native_isolation_disabled"]}`},
 	} {
 		for _, value := range []string{"", "false"} {
 			values := map[string]string{HostAuthWaitStatusEventEnvironment: value}

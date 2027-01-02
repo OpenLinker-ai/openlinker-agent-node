@@ -285,6 +285,185 @@ for networks where WebSocket is known to be unavailable. Transport changes are
 implemented by the SDK and reuse the current session identity, journal,
 encrypted spool, leases, and per-Run cancellation state.
 
+## Accepting invited callers
+
+Set `OPENLINKER_AGENT_NODE_ACCEPT_INVITED_CALLERS=true` to let a compatible Core
+assign Runs authorized by an invitation to this Node. The default is **false**.
+Unset, empty and whitespace-only values keep the current feature set. The switch
+accepts `true/false`, `1/0`, `yes/no` and `on/off`, ignoring case and surrounding
+whitespace. Other values stop startup before discovery. Run
+`openlinker-agent-node --check-config` in the service environment to inspect
+the top-level `accept_invited_callers` boolean. It reports configured intent.
+Core enrollment and provider preflight happen at startup.
+
+When enabled, the SDK Worker adds `collab_callers.v1` to the existing Runtime
+features. Core controls invitations, grants and assignment eligibility. A Node
+without this feature remains eligible for ordinary Runs. If only Nodes without
+this feature are available, Core reports `missing_feature` for queued Runs that
+require it. The switch adds no grant IDs, grant versions or required features
+to backend requests or provider prompts.
+
+- **Codex and Claude** require [native isolation](docs/native-session-isolation.md).
+  Startup rejects `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` and Codex mock
+  responses. Runs require a trusted Core principal and current conversation.
+  Only invite people you trust. Invited callers and the owner use the same
+  configured tools and host login. Session storage is separate for each
+  principal and conversation.
+- **HTTP, OpenClaw, command and A2A** rely on the operator and backend for
+  isolation. Review access to files, credentials, tools and external services
+  before enabling this switch. Advertising a feature cannot verify those controls.
+
+Changing the switch in either direction changes the enrolled feature set.
+Core rejects a same-version restart under the old identity with different features.
+Use a [Core-controlled version change](docs/controlled-upgrade.md) with the complete
+`target_features` set or enroll a new identity with a new credential and private
+data directory. Before removal, disable invitations for the Agent, let affected
+Runs finish or revoke the grants, and confirm all work and SDK uploads have
+settled. Preserve the existing data directory and spool.
+
+## Questions and bound MCP approvals
+
+`OPENLINKER_AGENT_INTERACTIONS` defaults to off. When enabled, startup requires
+a standard profile with Codex CLI 0.180.0 or Claude Code 2.1.358. The Worker
+advertises questions and bound MCP approvals after preflight. Core controls
+whether a particular assignment may wait and which operations need approval.
+The decision only applies to the original attempt, binding and arguments.
+
+Native session isolation uses a different profile. Use separate enrollments
+and data directories for interactions and for isolated invited callers. Keep
+the isolation required by invited callers enabled. A feature change requires
+the enrollment procedure described above.
+
+## Protected sessions and delegation batches
+
+All switches here default to off. They require a matching Core and Go SDK.
+Choose a separate, standard Codex 0.180.0 or Claude Code 2.1.358 enrollment
+with `OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off`. Keep existing native
+isolation and invited-caller enrollments intact. Feature changes require the
+[controlled enrollment procedure](docs/controlled-upgrade.md). Never share a
+Worker data directory or remove the spool when changing features.
+
+| Environment variable | Effect when set to `true` |
+| --- | --- |
+| `OPENLINKER_AGENT_FRESH_SESSIONS` | Accept a Core-bound, sealed conversation with an isolated native Agent. |
+| `OPENLINKER_AGENT_PROPOSAL_FILES` | Accept ordered read-only materials. Also requires fresh sessions. |
+| `OPENLINKER_AGENT_DELEGATION_READONLY` | Accept only the approved child message on the dedicated inference path for batch children. |
+| `OPENLINKER_AGENT_DELEGATION_BATCH` | Offer three batch tools to an authorized native parent. Requires two to 32 distinct UUIDs in `OPENLINKER_AGENT_NODE_DELEGATION_TARGETS`. |
+
+The parent sees `delegate_batch`, `get_delegated_batch` and
+`wait_delegated_batch` only for a negotiated, authorized attempt. Core
+verifies the approved order, message bytes, limits, deadlines and costs.
+One group has two to four different targets and `join=all`. Reuse the exact
+request and key after an uncertain reply. The group and slots share the
+64-key budget with existing single calls. Read or wait again with `next_seq`
+while work remains. A wait is bounded by 30 seconds and the remaining
+attempt budget. A pending join keeps the original parent result in the SDK
+spool. A child-only instance cannot serve a parent. A dual-role instance
+also advertises `delegation_parent.v1`.
+
+For sessions and read-only children, approve the **same Agent** for ordinary
+and isolated execution. Use the matching arm64 native binary, an absolute
+workspace and an explicit model under `OPENLINKER_AGENT_NODE_CODEX_` or
+`OPENLINKER_AGENT_NODE_CLAUDE_` with suffixes `BIN`, `WORKSPACE` and `MODEL`.
+The host checks the exact binary digest, version and sandbox at startup.
+Scripts and unsupported builds cannot enroll. A parent-only enrollment
+keeps its existing startup requirements.
+
+| Setting | Required value |
+| --- | --- |
+| `OPENLINKER_AGENT_INSTRUCTION_FILE` | Absolute path to the approved `AGENTS.md` (Codex) or `CLAUDE.md` (Claude) in that workspace. |
+| `OPENLINKER_AGENT_READONLY_BASE_URL` | The ordinary model service's HTTPS origin ending in `/v1`. Set `OPENLINKER_AGENT_NODE_CODEX_BASE_URL` to this exact URL or `OPENLINKER_AGENT_NODE_CLAUDE_BASE_URL` to the same origin without `/v1`. |
+| `OPENLINKER_AGENT_READONLY_MODEL` | The ordinary Agent's exact model ID. |
+| `OPENLINKER_AGENT_READONLY_ROOT` | Dedicated absolute directory, mode 0700, owned by the Runtime user. Its parent must exist. Keep it outside provider workspaces and preserve it across restarts. |
+| `OPENLINKER_AGENT_READONLY_KEY_FILE` | Optional owner-only regular secret file for HTTPS. Use a credential restricted to this model endpoint. |
+
+Keep the ordinary credential in `CODEX_API_KEY`, `ANTHROPIC_API_KEY` or
+`ANTHROPIC_API_KEY_FILE` as appropriate. Claude uses explicit API authentication.
+The protected channel only uses its own credential. Set
+`OPENLINKER_SKILL_PACKAGES_DISABLED=true`, provider `WEB_SEARCH=false` and
+`SESSION_REUSE=false`. For Codex also set
+`OPENLINKER_AGENT_NODE_CODEX_IMAGE_INPUT=false` and
+`OPENLINKER_AGENT_NODE_CODEX_FILE_INPUT=false`. Leave continuation,
+environment passthrough, proxies and other instruction sources disabled.
+
+Use one nonempty, owner-controlled UTF-8 instruction file of at most 32 KiB.
+The directory and file must be owned by the Runtime user and must disallow
+group or other writes. Symlinks, includes (including `@`), extra project or
+user rules, skills and conflicting settings prevent enrollment. Verify that
+the file is suitable for submission to the model. Both paths load the same
+original text as Codex developer instructions or a Claude system prompt.
+The host checks for changes before each use. Drain and re-enroll after a
+change. A stale or absent native binding cannot resume protected work.
+
+Before enrollment, run `openlinker-agent-node --native-binding` on the target
+machine as the Runtime user with exactly the intended settings. Use no other
+arguments. Both the Codex and Claude profiles above require
+`OPENLINKER_AGENT_NODE_SESSION_ISOLATION=off` only on the dedicated enrollment.
+This disables ordinary native session isolation there. Keep that default on
+existing Agents that rely on host login or invited callers. The protected
+channel runs its own isolated command and never restores ordinary sessions.
+
+Use explicit API authentication as described above. Omit platform credentials.
+The command checks the ordinary CLI, instruction source and protected sandbox
+locally, including a local test exchange. It can initialize the private
+read-only root. It does not contact Core or the model service, start a Worker,
+or validate remote access. Success prints one line, `native_binding.v1.`
+followed by 64 lowercase hexadecimal digits. Failure exits nonzero with empty
+stdout. Review the exact settings and this value before approving it in Core.
+Changing the service, model, instructions or protected features requires a
+new check. A successful check does not authorize work.
+
+Startup tests an isolated command locally. Each authorized turn sends one
+non-streaming request to `POST /v1/responses` with `store:false` for Codex
+or `POST /v1/messages` for Claude. Use stateless inference with no
+server-side actions, retrieval or memory. Review its retention policy before
+enrollment. The client sends no native sessions, tools, file paths, browser state,
+platform credentials or previous response handles. It accepts one completed
+assistant text answer. A session reply and each user message are limited to
+4,000 Unicode characters. Session history contains only Core-approved text
+pairs from this root. Each root uses a stable startup proof bound to the local
+instance, model, principal and policy. A read-only batch child may return up
+to 16,000 Unicode characters. A fixed system message states this limit before
+the unchanged user message. Batch children receive no conversation history.
+
+The native client validates the instructions and prepares the request inside
+the isolated command. The host then builds the model request itself, so these
+settings differ from an ordinary Agent run:
+
+- Reasoning effort, thinking budget and other client model options are not
+  carried over. The model service applies its own defaults.
+- Claude requests always use `max_tokens` 16384, including any reasoning. An
+  answer cut off by this limit fails instead of being delivered in part.
+- One turn, including local checks and the model response, ends after 130
+  seconds. A slow reasoning model can exceed this limit.
+- The host adds the approved history and materials. The native client does not
+  read them.
+
+Try the exact model with representative questions before enrollment.
+
+Materials contain the body followed by one to three verified UTF-8 or static
+PNG files, up to 10 MiB combined for the files. The host acknowledges each
+contiguous segment only after syncing the bytes and receipt. It checks the
+complete contents and waits for final authorization before sending anything
+to inference. Temporary input files are unlinked before use. The private
+`receipts` directory stores offsets, hashes and times for reconciliation.
+An interrupted request after transmission can leave execution unconfirmed.
+Keep the receipt and check Core before freeing capacity or retrying.
+
+## Explicit text artifact sources
+
+An HTTP, OpenClaw or command backend may set
+`OPENLINKER_AGENT_ARTIFACT_TEXT_SOURCE` to exactly one of `final_only`,
+`stream_only` or `both` when it guarantees that delivery format. Use a stable
+`artifact_id`, `artifact_type:"text"` and explicit `visibility:"shared"`
+on each intended item. Place `output.artifacts` and `events` in one complete
+JSON report, or submit ordered `run.artifact.delta` events through the helper.
+Keep the same ID across both channels, set `last_chunk:true` on the final
+delta and preserve empty resets. Core checks the actual attempt, ordered
+events, final result and current visibility before sharing. Plain summaries
+never create a shared artifact. Leaving this option unset preserves the
+legacy bridge response.
+
 ## Backend envelope
 
 HTTP and command backends receive a run envelope. When the local helper is

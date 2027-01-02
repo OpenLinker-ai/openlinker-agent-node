@@ -7,6 +7,7 @@ import (
 	"time"
 
 	agentexec "github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters"
+	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/collabcallers"
 	"github.com/OpenLinker-ai/openlinker-agent-node/pkg/adapters/imageinput"
 	openlinker "github.com/OpenLinker-ai/openlinker-go"
 )
@@ -33,6 +34,13 @@ func NewFromLookup(get EnvLookup) (*Node, error) {
 	}
 	helper, err := helperFromEnv(get, adapterMode)
 	if err != nil {
+		return nil, err
+	}
+	adapter, err = configureArtifactSource(get, adapter, helper)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureProtectedAdapter(get, adapter); err != nil {
 		return nil, err
 	}
 	publicA2A, err := publicA2AFromEnv(get)
@@ -92,6 +100,11 @@ func NewFromLookup(get EnvLookup) (*Node, error) {
 }
 
 func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
+	accept, err := collabcallers.FromEnv(get)
+	if err != nil {
+		return nil, err
+	}
+	callers := invitedCallerPolicy(accept)
 	timeout, err := numberOption(get("OPENLINKER_AGENT_NODE_TIMEOUT_MS"), 15*60_000, "OPENLINKER_AGENT_NODE_TIMEOUT_MS")
 	if err != nil {
 		return nil, err
@@ -116,9 +129,10 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			return nil, err
 		}
 		return HTTPAdapter{
-			URL:     get("OPENLINKER_AGENT_NODE_HTTP_URL"),
-			Headers: headers,
-			Timeout: time.Duration(timeout) * time.Millisecond,
+			invitedCallerPolicy: callers,
+			URL:                 get("OPENLINKER_AGENT_NODE_HTTP_URL"),
+			Headers:             headers,
+			Timeout:             time.Duration(timeout) * time.Millisecond,
 		}, nil
 	case "a2a":
 		if err := unisolatedAdapterOptions(get, authConcurrency, authWaitEvent); err != nil {
@@ -133,6 +147,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			return nil, err
 		}
 		return A2AAdapter{
+			invitedCallerPolicy: callers,
 			BaseURL:             get("OPENLINKER_AGENT_NODE_A2A_BASE_URL"),
 			Token:               get("OPENLINKER_UPSTREAM_A2A_TOKEN"),
 			Headers:             headers,
@@ -155,14 +170,15 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			cwd, _ = os.Getwd()
 		}
 		return CommandAdapter{
-			Command:      get("OPENLINKER_AGENT_NODE_COMMAND"),
-			Args:         args,
-			CWD:          cwd,
-			EnvAllowlist: envAllowlist,
-			Timeout:      time.Duration(timeout) * time.Millisecond,
+			invitedCallerPolicy: callers,
+			Command:             get("OPENLINKER_AGENT_NODE_COMMAND"),
+			Args:                args,
+			CWD:                 cwd,
+			EnvAllowlist:        envAllowlist,
+			Timeout:             time.Duration(timeout) * time.Millisecond,
 		}, nil
 	case "claude":
-		isolation, err := providerIsolationFromEnv(get, "claude", authConcurrency, authWaitEvent)
+		isolation, err := providerIsolationFromEnv(get, "claude", authConcurrency, authWaitEvent, callers)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +204,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &NativeAdapter{Config: agentexec.ProviderConfig{
+		return &NativeAdapter{invitedCallerPolicy: callers, Config: agentexec.ProviderConfig{
 			SessionIsolation:        isolation,
 			HostAuthConcurrency:     authConcurrency,
 			HostAuthWaitStatusEvent: authWaitEvent,
@@ -205,7 +221,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			DelegationBrokerRoot: get("OPENLINKER_AGENT_NODE_DELEGATION_BROKER_ROOT"),
 		}}, nil
 	case "codex":
-		isolation, err := providerIsolationFromEnv(get, "codex", authConcurrency, authWaitEvent)
+		isolation, err := providerIsolationFromEnv(get, "codex", authConcurrency, authWaitEvent, callers)
 		if err != nil {
 			return nil, err
 		}
@@ -269,6 +285,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			return nil, err
 		}
 		return &CodexAdapter{
+			invitedCallerPolicy:     callers,
 			SessionIsolation:        isolation,
 			HostAuthConcurrency:     authConcurrency,
 			HostAuthWaitStatusEvent: authWaitEvent,
@@ -294,7 +311,7 @@ func adapterFromEnv(get EnvLookup, mode string) (Adapter, error) {
 			EnvAllowlist:         envAllowlist, ContinueOnMaxMessages: continueOnMaxMessages,
 		}, nil
 	case "acp":
-		return acpAdapterFromEnv(get, authConcurrency, authWaitEvent, envAllowlist)
+		return acpAdapterFromEnv(get, authConcurrency, authWaitEvent, callers, envAllowlist)
 	case "module":
 		return nil, fmt.Errorf("module adapter is not supported by the Go agent node; use http, command, openclaw, a2a, codex, claude, or acp")
 	default:
