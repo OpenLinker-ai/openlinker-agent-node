@@ -20,7 +20,14 @@ func buildPrompt(
 		contextPayload["conversation"] = conversation
 	}
 	encoded, _ := json.MarshalIndent(contextPayload, "", "  ")
-	lines := []string{agentprompt.RuntimePrefix(provider) + string(encoded)}
+	lines := []string{
+		agentprompt.RuntimePrefix(provider) + string(encoded),
+		"",
+		"Return only the answer intended for the end user.",
+		"Do not include internal analysis, scratch work, deliberation, tool narration, or your working plan.",
+		"An analysis or plan requested by the task is part of the answer.",
+		"Follow a request for a short acknowledgement exactly.",
+	}
 	if conversation != nil {
 		lines = append(lines, "", "conversation.history_before_current contains Core-owned prior messages.", "The current user request is in input; do not ask the user to resend prior messages.")
 	}
